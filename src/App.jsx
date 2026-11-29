@@ -7,6 +7,8 @@ import {
   createStartingBoard,
   fenToEditorState,
   getKingSquare,
+  findForcedMate,
+  findConditionalMate,
   validatePosition,
 } from './lib/chessPosition.js'
 import { StockfishService } from './lib/stockfishService.js'
@@ -43,7 +45,7 @@ function App() {
   const [placementArmed, setPlacementArmed] = useState(false)
   const [engineStatus, setEngineStatus] = useState('loading')
   const [engineDepth, setEngineDepth] = useState(0)
-  const [analysisStrength, setAnalysisStrength] = useState('standard')
+  const [analysisStrength, setAnalysisStrength] = useState('deep')
   const stockfish = useRef(null)
   const engineRef = useRef(null)
 
@@ -63,6 +65,9 @@ function App() {
   const [capturedByWhite, setCapturedByWhite] = useState([])
   const [capturedByBlack, setCapturedByBlack] = useState([])
 
+  const [forcedProof, setForcedProof] = useState(null)
+  const [conditionalProof, setConditionalProof] = useState([])
+
   useEffect(() => {
     engineRef.current = new StockfishService({
       onStatus: setEngineStatus,
@@ -78,6 +83,17 @@ function App() {
           if (result.bestMove && result.bestMove !== '(none)') {
             setRecommendedMove({ from: result.bestMove.slice(0, 2), to: result.bestMove.slice(2, 4) })
           }
+        }
+        if (result.status === 'complete') {
+          if (result.mate !== null && result.mate > 0) {
+            const proof = findForcedMate(result.fen, turn, 7)
+            setForcedProof(proof)
+            setConditionalProof(findConditionalMate(result.fen, turn, 5))
+          } else {
+            setForcedProof(null)
+            setConditionalProof([])
+          }
+          analyseConditionalReplies(result.fen, positionGenerationRef.current)
         }
       },
       onError: (message) => {
@@ -130,6 +146,11 @@ function App() {
     setTurn(nextTurn)
     setCastling(nextCastling)
     setEnPassant(nextEnPassant)
+    setAttackAnalysis(null)
+    setDefenceAnalysis(null)
+    setAttackSquares([])
+    setDefenceSquares([])
+    setRecommendedMove(null)
   }
 
   function handleSquareClick(square) {
@@ -538,6 +559,63 @@ function App() {
   }, [fen, position.valid, position.checkmate, position.stalemate, position.draw, turn])
 
   const [boardOrientation, setBoardOrientation] = useState('w')
+  const positionGenerationRef = useRef(0)
+  const conditionalTimersRef = useRef([])
+  const [conditionalAnalysis, setConditionalAnalysis] = useState([])
+
+  useEffect(() => {
+    positionGenerationRef.current += 1
+    conditionalTimersRef.current.forEach((timer) => window.clearTimeout(timer))
+    conditionalTimersRef.current = []
+    setConditionalAnalysis([])
+  }, [board, turn, castling, enPassant])
+
+  useEffect(() => {
+    if (engineStatus !== 'ready' || !attackAnalysis) return
+    const generation = positionGenerationRef.current
+    analyseConditionalReplies(fen, generation)
+    return () => {
+      window.clearTimeout()
+    }
+  }, [attackAnalysis, engineStatus, fen])
+
+  function analyseConditionalReplies(currentFen, generation) {
+    try {
+      const chess = new Chess(currentFen)
+      const replies = chess.moves({ verbose: true }).slice(0, 3)
+      replies.forEach((reply, index) => {
+        const timer = window.setTimeout(() => {
+          if (positionGenerationRef.current !== generation) return
+          const branch = new Chess(currentFen)
+          const move = branch.move({ from: reply.from, to: reply.to, promotion: reply.promotion || 'q' })
+          if (!move) return
+
+          const branchMoves = branch.moves({ verbose: true })
+          let mateMove = null
+          let mate = null
+          for (const candidate of branchMoves.slice(0, 12)) {
+            const test = new Chess(branch.fen())
+            const played = test.move({ from: candidate.from, to: candidate.to, promotion: candidate.promotion || 'q' })
+            if (played && test.isCheckmate()) {
+              mateMove = played.san
+              mate = 2
+              break
+            }
+          }
+
+          setConditionalAnalysis((current) => [...current.filter((item) => item.opponentMove !== move.san).slice(0, 5), {
+            opponentMove: move.san,
+            mate,
+            mateMove,
+            avoids: mateMove === null,
+          }])
+        }, 900 + index * 250)
+        conditionalTimersRef.current.push(timer)
+      })
+    } catch {
+      setConditionalAnalysis([])
+    }
+  }
 
   return (
     <div className="app">
@@ -606,7 +684,7 @@ function App() {
             <button onClick={copyFen}>Copy FEN</button>
           </div>
           <div className="row">
-            <div><span>Engine</span><strong>{engineStatus === 'ready' ? 'Ready' : engineStatus === 'analyzing' ? 'Analyzing' : engineStatus === 'loading' ? 'Loading' : 'Error'}</strong></div>
+            <div><span>Engine</span><strong>{engineStatus === 'analyzing' ? 'Reanalysing position…' : engineStatus === 'ready' ? 'Ready' : engineStatus === 'loading' ? 'Loading engine…' : 'Error'}</strong></div>
             <div><span>Depth</span><strong>{engineDepth || '—'}</strong></div>
           </div>
           {moveError && <div className="error">{moveError}</div>}
@@ -638,7 +716,28 @@ function App() {
             {attackAnalysis.mate !== null && attackAnalysis.mate > 0 && (
               <div className="mate-callout">
                 <span>FORCED CHECKMATE</span>
-                <strong>You can checkmate the opponent king in {attackAnalysis.mate} {attackAnalysis.mate === 1 ? 'move' : 'moves'}.</strong>
+                <strong>{classifyMate(attackAnalysis, turn).label}</strong>
+              </div>
+            )}
+            {attackAnalysis.candidates?.length > 0 && (
+              <div className="candidate-card">
+                <span>TOP CANDIDATE MOVES</span>
+                {attackAnalysis.candidates.slice(0, 3).map((candidate, index) => {
+                  const pvMove = candidate.pv?.[0]
+                  return (
+                    <div className="candidate-row" key={`${candidate.multipv}-${pvMove}`}>
+                      <strong>{pvMove ? formatPv(fen, [pvMove]) : `Candidate ${index + 1}`}</strong>
+                      <span>{candidate.mate !== null ? getMateLabel(candidate) : formatEvaluation(candidate)}</span>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            {forcedProof && (
+              <div className="mate-callout">
+                <span>FORCED CHECKMATE — VERIFIED</span>
+                <strong>{turn === 'w' ? 'White' : 'Black'} can force mate in {forcedProof.mateIn} moves.</strong>
+                <p>{forcedProof.pv.join(' · ')}</p>
               </div>
             )}
           </div>
@@ -727,4 +826,29 @@ function getCustomCastlingMoves(chess, board, square, castlingRights) {
     }
 
     return targets
+  }
+
+  function classifyMate(analysis, sideToMove) {
+    if (!analysis || analysis.mate === null || !Number.isFinite(analysis.mate)) {
+      return { category: 'no-mate', label: 'No forced mate found within the current search.' }
+    }
+
+    if (analysis.mate > 0) {
+      const sideName = sideToMove === 'w' ? 'White' : 'Black'
+      return { category: 'forced-mate', label: `${sideName} has Forced Mate in ${analysis.mate}.` }
+    }
+
+    if (analysis.mate < 0) {
+      const opponentName = sideToMove === 'w' ? 'Black' : 'White'
+      return { category: 'opponent-mate', label: `${opponentName} has Forced Mate in ${Math.abs(analysis.mate)} against the side to move.` }
+    }
+
+    return { category: 'no-mate', label: 'No forced mate found within the current search.' }
+  }
+
+  function predictedMateCandidates(candidates = []) {
+    if (!candidates.length) return []
+    return candidates
+      .filter((candidate) => candidate.mate !== null && candidate.mate > 0)
+      .slice(0, 3)
   }

@@ -7,6 +7,7 @@ export class StockfishService {
     this.requestId = 0
     this.activeRequest = null
     this.latestInfo = null
+    this.candidates = new Map()
   }
 
   async start() {
@@ -34,6 +35,8 @@ export class StockfishService {
     const id = this.requestId
     this.activeRequest = { id, fen, kind }
     this.latestInfo = null
+    this.candidates = new Map()
+    this.worker.postMessage('setoption name MultiPV value 3')
     this.worker.postMessage('stop')
     this.worker.postMessage(`position fen ${fen}`)
     this.worker.postMessage(`go depth ${depth}`)
@@ -66,6 +69,7 @@ export class StockfishService {
       const parsed = this.parseInfo(line)
       if (parsed && this.activeRequest) {
         this.latestInfo = parsed
+        this.candidates.set(parsed.multipv, parsed)
         this.onResult({ ...parsed, id: this.activeRequest.id, kind: this.activeRequest.kind, status: 'progress', fen: this.activeRequest.fen })
       }
     }
@@ -74,13 +78,17 @@ export class StockfishService {
       if (!this.activeRequest) return
       const bestMove = line.split(/\s+/)[1]
       if (bestMove && bestMove !== '(none)' && this.latestInfo) {
+        const primaryCandidate = this.candidates.get(1) || this.latestInfo
+        const candidateMove = primaryCandidate.pv?.[0] || bestMove
+        const candidates = [...this.candidates.entries()].sort((a, b) => a[0] - b[0]).map(([multipv, candidate]) => ({ multipv, ...candidate }))
         this.onResult({
-          ...this.latestInfo,
-          bestMove,
+          ...primaryCandidate,
+          bestMove: candidateMove,
           id: this.activeRequest.id,
           kind: this.activeRequest.kind,
           status: 'complete',
           fen: this.activeRequest.fen,
+          candidates,
         })
       }
       this.onStatus('ready')
@@ -91,6 +99,7 @@ export class StockfishService {
   parseInfo(line) {
     const depthMatch = line.match(/\bdepth (\d+)/)
     const pvMatch = line.match(/\bpv (.+)$/)
+    const multipvMatch = line.match(/\bmultipv (\d+)/)
     const scoreMatch = line.match(/\b(score (?:cp|mate) (-?\d+))/)
     const mateMatch = line.match(/\bmate (-?\d+)/)
     const cpMatch = line.match(/\bcp (-?\d+)/)
@@ -102,6 +111,7 @@ export class StockfishService {
     if (mate !== null) evaluation = mate > 0 ? `M${mate}` : `-M${Math.abs(mate)}`
 
     return {
+      multipv: multipvMatch ? Number(multipvMatch[1]) : 1,
       depth: depthMatch ? Number(depthMatch[1]) : 0,
       evaluation,
       mate,
