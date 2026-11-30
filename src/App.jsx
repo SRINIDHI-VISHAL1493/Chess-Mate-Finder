@@ -1,762 +1,1111 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Chess } from 'chess.js'
 import ChessBoard from './components/ChessBoard.jsx'
 import PiecePalette from './components/PiecePalette.jsx'
 import {
+  boardFromChess,
   boardToFen,
   createStartingBoard,
   fenToEditorState,
-  getKingSquare,
-  findForcedMate,
   findConditionalMate,
+  findForcedMate,
+  getKingSquare,
+  identifyTactic,
   validatePosition,
 } from './lib/chessPosition.js'
 import { StockfishService } from './lib/stockfishService.js'
 import { pieceSymbol } from './lib/pieceSymbols.js'
 
-function snapshotOf(board, turn, castling, enPassant, capturedByWhite = [], capturedByBlack = []) {
-  return {
-    board: { ...board },
-    turn,
-    castling,
-    enPassant,
-    capturedByWhite: [...capturedByWhite],
-    capturedByBlack: [...capturedByBlack],
-  }
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+function snapshot(board, turn, castling, enPassant, capturedByWhite = [], capturedByBlack = []) {
+  return { board: { ...board }, turn, castling, enPassant, capturedByWhite: [...capturedByWhite], capturedByBlack: [...capturedByBlack] }
 }
 
-function App() {
+/** Convert a UCI move string (e.g. "e2e4") to SAN in a given position. */
+function uciToSan(fen, uciMove) {
+  if (!uciMove) return uciMove
+  try {
+    const chess = new Chess(fen)
+    const m = chess.move({ from: uciMove.slice(0, 2), to: uciMove.slice(2, 4), promotion: uciMove[4] || 'q' })
+    return m ? m.san : uciMove
+  } catch { return uciMove }
+}
+
+/** Format a PV array of UCI moves into readable SAN with move numbers. */
+function formatPv(fen, pv = []) {
+  if (!pv.length) return ''
+  try {
+    const chess = new Chess(fen)
+    const parts = []
+    let moveNum = chess.moveNumber()
+    let isWhite = chess.turn() === 'w'
+
+    for (const uciMove of pv.slice(0, 14)) {
+      if (isWhite) parts.push(`${moveNum}.`)
+      else if (parts.length === 0) parts.push(`${moveNum}…`)
+      const m = chess.move({ from: uciMove.slice(0, 2), to: uciMove.slice(2, 4), promotion: uciMove[4] || 'q' })
+      if (!m) break
+      parts.push(m.san)
+      if (!isWhite) moveNum += 1
+      isWhite = !isWhite
+    }
+    return parts.join(' ')
+  } catch { return pv.join(' ') }
+}
+
+/** Human-readable description of the best move for the UI headline. */
+function friendlyMove(fen, uciMove) {
+  if (!uciMove || uciMove === '(none)') return 'Calculating…'
+  try {
+    const chess = new Chess(fen)
+    const from = uciMove.slice(0, 2)
+    const piece = chess.get(from)
+    const m = chess.move({ from, to: uciMove.slice(2, 4), promotion: uciMove[4] || 'q' })
+    if (!m) return uciMove
+    const names = { p: 'Pawn', n: 'Knight', b: 'Bishop', r: 'Rook', q: 'Queen', k: 'King' }
+    const pieceName = piece ? names[piece.type] : 'Piece'
+    const suffix = m.san.includes('#') ? ' — Checkmate!' : m.san.includes('+') ? ' — Check!' : ''
+    return `${pieceName} ${m.san}${suffix}`
+  } catch { return uciMove }
+}
+
+/** Format an engine evaluation (cp or mate). */
+function formatEval(analysis) {
+  if (!analysis) return '—'
+  if (analysis.mate !== null && Number.isFinite(analysis.mate)) {
+    return analysis.mate > 0 ? `M${analysis.mate}` : `-M${Math.abs(analysis.mate)}`
+  }
+  if (typeof analysis.evaluation === 'number' && Number.isFinite(analysis.evaluation)) {
+    const v = analysis.evaluation.toFixed(2)
+    return analysis.evaluation >= 0 ? `+${v}` : `${v}`
+  }
+  return '—'
+}
+
+/**
+ * Classify the attack analysis result into one of the defined categories.
+ * Returns { category, label, detail }
+ */
+function classifyAttack(analysis, turn) {
+  if (!analysis) return null
+  const side = turn === 'w' ? 'White' : 'Black'
+  if (analysis.mate !== null && Number.isFinite(analysis.mate)) {
+    if (analysis.mate > 0) {
+      return { category: 'forced-mate', label: `Forced Mate in ${analysis.mate}`, detail: `${side} can deliver checkmate in ${analysis.mate} move${analysis.mate > 1 ? 's' : ''}.` }
+    }
+    if (analysis.mate < 0) {
+      const opp = turn === 'w' ? 'Black' : 'White'
+      return { category: 'opponent-mates', label: `${opp} mates in ${Math.abs(analysis.mate)}`, detail: `The opponent can force checkmate in ${Math.abs(analysis.mate)} move${Math.abs(analysis.mate) > 1 ? 's' : ''}.` }
+    }
+  }
+  if (typeof analysis.evaluation === 'number') {
+    if (analysis.evaluation > 2) return { category: 'advantage', label: 'Clear Advantage', detail: `${side} has a significant material and positional edge (+${analysis.evaluation.toFixed(2)}).` }
+    if (analysis.evaluation > 0.5) return { category: 'slight-advantage', label: 'Slight Advantage', detail: `${side} has a small edge.` }
+    if (analysis.evaluation < -2) return { category: 'disadvantage', label: 'Disadvantage', detail: `${side} is in a difficult position.` }
+    return { category: 'equal', label: 'Equal Position', detail: 'The position is roughly balanced.' }
+  }
+  return null
+}
+
+/**
+ * Classify the defence analysis result.
+ * The defence analysis is run from the opponent's perspective (flipped turn FEN),
+ * so a mate > 0 in that result means the opponent can mate the user's king.
+ */
+function classifyDefence(defenceAnalysis, position, turn) {
+  if (position.checkmate) {
+    const loser = turn === 'w' ? 'White' : 'Black'
+    return { category: 'checkmate', label: `${loser} is checkmated`, detail: 'The game is over.' }
+  }
+  if (position.stalemate) return { category: 'stalemate', label: 'Stalemate', detail: 'No legal moves — draw.' }
+  if (position.check) {
+    const checked = turn === 'w' ? 'White' : 'Black'
+    return { category: 'check', label: `${checked} king is in check`, detail: 'The king must escape or the check must be blocked.' }
+  }
+  if (!defenceAnalysis) return { category: 'safe', label: 'No immediate threats', detail: 'Engine is analysing…' }
+  if (defenceAnalysis.mate !== null && defenceAnalysis.mate > 0) {
+    const opp = turn === 'w' ? 'Black' : 'White'
+    return { category: 'mated', label: `${opp} has Forced Mate in ${defenceAnalysis.mate}`, detail: `The opponent can force checkmate in ${defenceAnalysis.mate} move${defenceAnalysis.mate > 1 ? 's' : ''}.` }
+  }
+  return { category: 'safe', label: 'No forced mate found against your king', detail: defenceAnalysis.mate !== null ? `Opponent evaluation: ${formatEval(defenceAnalysis)}` : 'No forced mate found within the configured search.' }
+}
+
+/** Extract squares visited in a PV line. */
+function pvSquares(fen, pv = []) {
+  if (!pv.length) return []
+  try {
+    const chess = new Chess(fen)
+    const squares = []
+    for (const uciMove of pv.slice(0, 10)) {
+      squares.push(uciMove.slice(0, 2), uciMove.slice(2, 4))
+      const m = chess.move({ from: uciMove.slice(0, 2), to: uciMove.slice(2, 4), promotion: uciMove[4] || 'q' })
+      if (!m) break
+    }
+    return [...new Set(squares)]
+  } catch { return [] }
+}
+
+/** Legal destinations for a piece on `square` using chess.js. */
+function getLegalDestinations(fen, square) {
+  try {
+    const chess = new Chess(fen)
+    return chess.moves({ square, verbose: true }).map((m) => m.to)
+  } catch { return [] }
+}
+
+/** Build the board object after a chess.js move is applied. */
+function boardAfterMove(chess) {
+  const next = {}
+  chess.board().forEach((row, ri) => {
+    const rank = 8 - ri
+    row.forEach((piece, fi) => {
+      next[`${String.fromCharCode(97 + fi)}${rank}`] = piece ?? null
+    })
+  })
+  return next
+}
+
+// ─── App ─────────────────────────────────────────────────────────────────────
+
+export default function App() {
   const starting = useMemo(() => createStartingBoard(), [])
+
+  // Board state
   const [board, setBoard] = useState(starting.board)
   const [turn, setTurn] = useState(starting.turn)
   const [castling, setCastling] = useState(starting.castling)
   const [enPassant, setEnPassant] = useState(starting.enPassant)
-  const [selectedPiece, setSelectedPiece] = useState({ color: 'w', type: 'q' })
-  const [selectedSquare, setSelectedSquare] = useState(null)
+
+  // Interaction state
+  const [editorMode, setEditorMode] = useState('move')
+  const [selectedPiece, setSelectedPiece] = useState(null)
   const [movingFrom, setMovingFrom] = useState(null)
-  const [lastModifiedSquare, setLastModifiedSquare] = useState(null)
+  const [legalSquares, setLegalSquares] = useState([])
+  const [moveError, setMoveError] = useState('')
+
+  // History
   const [history, setHistory] = useState([])
   const [future, setFuture] = useState([])
+
+  // Captured pieces
+  const [capturedByWhite, setCapturedByWhite] = useState([])
+  const [capturedByBlack, setCapturedByBlack] = useState([])
+
+  // FEN
   const [fenInput, setFenInput] = useState('')
   const [fenMessage, setFenMessage] = useState('')
-  const [moveError, setMoveError] = useState('')
-  const [legalSquares, setLegalSquares] = useState([])
-  const [editorMode, setEditorMode] = useState('move')
-  const [placementArmed, setPlacementArmed] = useState(false)
+
+  // PGN
+  const [pgnInput, setPgnInput] = useState('')
+  const [pgnMoves, setPgnMoves] = useState([])      // list of { fen, san, moveNumber, color }
+  const [pgnCursor, setPgnCursor] = useState(-1)    // index into pgnMoves or -1
+  const [showPgnPanel, setShowPgnPanel] = useState(false)
+
+  // Engine
+  const engineRef = useRef(null)
   const [engineStatus, setEngineStatus] = useState('loading')
   const [engineDepth, setEngineDepth] = useState(0)
   const [analysisStrength, setAnalysisStrength] = useState('deep')
-  const stockfish = useRef(null)
-  const engineRef = useRef(null)
 
+  // Analysis results
   const [attackAnalysis, setAttackAnalysis] = useState(null)
   const [defenceAnalysis, setDefenceAnalysis] = useState(null)
   const [attackSquares, setAttackSquares] = useState([])
   const [defenceSquares, setDefenceSquares] = useState([])
-
   const [recommendedMove, setRecommendedMove] = useState(null)
+  const [tacticalLabel, setTacticalLabel] = useState(null)
+
+  // Forced / conditional mate proofs
+  const [forcedProof, setForcedProof] = useState(null)
+  const [conditionalProofs, setConditionalProofs] = useState([])
+
+  // Board orientation and UI
+  const [boardOrientation, setBoardOrientation] = useState('w')
+  const [endgamePopup, setEndgamePopup] = useState(null)
+
+  // What-if explore mode
+  const [whatifMode, setWhatifMode] = useState(false)
+  const whatifBoardRef = useRef(null)          // Gap 10: use ref so commit() reads live value
+  const [whatifHighlights, setWhatifHighlights] = useState([])
+  const [whatifFen, setWhatifFen] = useState(null)
+
+  // ── Derived ──────────────────────────────────────────────────────────────
 
   const fen = boardToFen(board, turn, castling, enPassant)
   const position = validatePosition(fen)
-  const checkedKing = position.check
-    ? getKingSquare(board, turn)
-    : null
+  const checkedKing = position.check ? getKingSquare(board, turn) : null
 
-  const [capturedByWhite, setCapturedByWhite] = useState([])
-  const [capturedByBlack, setCapturedByBlack] = useState([])
+  // Keep a ref so engine callbacks can read the latest FEN without stale closure.
+  const fenRef = useRef(fen)
+  fenRef.current = fen
 
-  const [forcedProof, setForcedProof] = useState(null)
-  const [conditionalProof, setConditionalProof] = useState([])
+  // Flipped-FEN for the defence analysis (we analyse the opponent's attacking chances).
+  const defenceFen = useMemo(() => {
+    const f = fen.split(' ')
+    f[1] = turn === 'w' ? 'b' : 'w'
+    return f.join(' ')
+  }, [fen, turn])
+  const defenceFenRef = useRef(defenceFen)
+  defenceFenRef.current = defenceFen
+
+  // ── Engine setup ─────────────────────────────────────────────────────────
 
   useEffect(() => {
     engineRef.current = new StockfishService({
       onStatus: setEngineStatus,
+      onError: (msg) => {
+        setMoveError(typeof msg === 'string' ? msg : 'Engine error.')
+        setEngineStatus('error')
+      },
       onResult: (result) => {
-        if (result.fen !== fenRef.current) return
-        setEngineDepth(result.depth)
-        if (result.kind === 'defence') {
-          setDefenceAnalysis(result)
-          setDefenceSquares(pvSquares(result.fen, result.pv))
-        } else {
+        // Discard stale responses: check the FEN the job was analysing.
+        if (result.kind === 'attack') {
+          if (result.fen !== fenRef.current) return
+          setEngineDepth(result.depth)
           setAttackAnalysis(result)
           setAttackSquares(pvSquares(result.fen, result.pv))
           if (result.bestMove && result.bestMove !== '(none)') {
             setRecommendedMove({ from: result.bestMove.slice(0, 2), to: result.bestMove.slice(2, 4) })
+            setTacticalLabel(identifyTactic(result.fen, result.bestMove))
           }
-        }
-        if (result.status === 'complete') {
-          if (result.mate !== null && result.mate > 0) {
-            const proof = findForcedMate(result.fen, turn, 7)
-            setForcedProof(proof)
-            setConditionalProof(findConditionalMate(result.fen, turn, 5))
-          } else {
-            setForcedProof(null)
-            setConditionalProof([])
+          if (result.status === 'complete') {
+            if (result.mate !== null && result.mate > 0) {
+              const proof = findForcedMate(result.fen, turn, 7)
+              setForcedProof(proof)
+            } else {
+              setForcedProof(null)
+            }
+            // Gap 3: always search for conditional mates (depth 3 max to stay fast).
+            // Run in a macrotask so it never blocks the render cycle.
+            setTimeout(() => {
+              if (result.fen !== fenRef.current) return // position changed while we waited
+              const conditionals = findConditionalMate(result.fen, turn, 3)
+              setConditionalProofs(conditionals)
+            }, 0)
           }
-          analyseConditionalReplies(result.fen, positionGenerationRef.current)
+        } else if (result.kind === 'defence') {
+          if (result.fen !== defenceFenRef.current) return
+          setEngineDepth((d) => Math.max(d, result.depth))
+          setDefenceAnalysis(result)
+          setDefenceSquares(pvSquares(result.fen, result.pv))
         }
-      },
-      onError: (message) => {
-        setMoveError(typeof message === 'string' ? message : 'The chess engine could not continue.')
-        setEngineStatus('error')
       },
     })
     engineRef.current.start()
     return () => engineRef.current?.stop()
-  }, [])
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fenRef = useRef(fen)
-  fenRef.current = fen
+  // ── Analysis trigger ─────────────────────────────────────────────────────
+
+  const strengthDepth = analysisStrength === 'quick' ? 8 : analysisStrength === 'standard' ? 12 : 18
 
   useEffect(() => {
     if (!position.valid) {
       engineRef.current?.cancel()
       setAttackAnalysis(null)
       setDefenceAnalysis(null)
-      setEngineDepth(0)
+      setAttackSquares([])
+      setDefenceSquares([])
       setRecommendedMove(null)
+      setForcedProof(null)
+      setConditionalProofs([])
+      setEngineDepth(0)
       return
     }
 
-    const strengthDepth = analysisStrength === 'quick' ? 8 : analysisStrength === 'deep' ? 18 : 12
+    // Debounce rapid edits by 450 ms.
     setAttackAnalysis(null)
     setDefenceAnalysis(null)
     setAttackSquares([])
     setDefenceSquares([])
     setRecommendedMove(null)
+    setForcedProof(null)
+    setConditionalProofs([])
+
     const timer = window.setTimeout(() => {
+      engineRef.current?.cancel()
       engineRef.current?.analyze(fen, strengthDepth, 'attack')
-      const oppositeTurn = turn === 'w' ? 'b' : 'w'
-      const fields = fen.split(' ')
-      fields[1] = oppositeTurn
-      const threatFen = fields.join(' ')
-      window.setTimeout(() => engineRef.current?.analyze(threatFen, strengthDepth, 'defence'), 700)
+      engineRef.current?.analyze(defenceFen, strengthDepth, 'defence')
     }, 450)
 
     return () => {
       window.clearTimeout(timer)
       engineRef.current?.cancel()
     }
-  }, [fen, position.valid, turn, analysisStrength])
+  }, [fen, defenceFen, position.valid, strengthDepth]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Endgame popup ────────────────────────────────────────────────────────
+
+  useEffect(() => {
+    if (!position.valid) { setEndgamePopup(null); return }
+    if (position.checkmate) {
+      const winner = turn === 'w' ? 'Black' : 'White'
+      const loser = turn === 'w' ? 'White' : 'Black'
+      setEndgamePopup({ type: 'checkmate', title: 'Checkmate', message: `${winner} wins — ${loser} is checkmated.` })
+    } else if (position.stalemate) {
+      setEndgamePopup({ type: 'stalemate', title: 'Stalemate', message: 'The position is a draw — the player to move has no legal move and is not in check.' })
+    } else if (position.draw) {
+      setEndgamePopup({ type: 'draw', title: 'Draw', message: 'The position is drawn by chess rules.' })
+    } else {
+      setEndgamePopup(null)
+    }
+  }, [fen, position.valid, position.checkmate, position.stalemate, position.draw, turn]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Board commit helper ───────────────────────────────────────────────────
 
   function commit(nextBoard, nextTurn = turn, nextCastling = castling, nextEnPassant = enPassant) {
-    setHistory((items) => [...items, snapshotOf(board, turn, castling, enPassant, capturedByWhite, capturedByBlack)].slice(-100))
+    setHistory((h) => [...h, snapshot(board, turn, castling, enPassant, capturedByWhite, capturedByBlack)].slice(-100))
     setFuture([])
     setBoard(nextBoard)
     setTurn(nextTurn)
     setCastling(nextCastling)
     setEnPassant(nextEnPassant)
-    setAttackAnalysis(null)
-    setDefenceAnalysis(null)
-    setAttackSquares([])
-    setDefenceSquares([])
-    setRecommendedMove(null)
+    setMovingFrom(null)
+    setLegalSquares([])
+    // Gap 10: exit what-if using ref-based helper so board restores correctly
+    if (whatifMode) exitWhatifSilent()
   }
 
+  // ── Square click handler ─────────────────────────────────────────────────
+
   function handleSquareClick(square) {
-    setSelectedSquare(square)
     setMoveError('')
 
+    // ── Erase mode
     if (editorMode === 'erase') {
-      if (board[square]) {
-        commit({ ...board, [square]: null })
-        setLastModifiedSquare(square)
-      }
+      if (board[square]) commit({ ...board, [square]: null })
       return
     }
 
+    // ── Place mode
     if (editorMode === 'place') {
-      if (!selectedPiece || !placementArmed) {
-        setMoveError('Select a piece from a palette first.')
-        return
-      }
+      if (!selectedPiece) { setMoveError('Select a piece from the palette first.'); return }
       commit({ ...board, [square]: { ...selectedPiece } })
-      setLastModifiedSquare(square)
       return
     }
 
-    if (movingFrom) {
-      if (movingFrom === square) {
-        setMovingFrom(null)
-        setLegalSquares([])
-        setLastModifiedSquare(null)
-        return
-      }
+    // ── Move mode
 
-      const clickedPiece = board[square]
-      if (clickedPiece?.color === turn) {
-        try {
-          const chess = new Chess(fen)
-          const destinations = chess.moves({ square, verbose: true }).map((move) => move.to)
-          setMovingFrom(square)
-          setLegalSquares(destinations)
-          setLastModifiedSquare(square)
-        } catch {
-          setMoveError('This position is invalid for legal-move analysis.')
-        }
-        return
-      }
-
-      try {
-        const chess = new Chess(fen)
-        const customTargets = getCustomCastlingMoves(chess, board, movingFrom, castling)
-        if (customTargets.includes(square)) {
-          const king = board[movingFrom]
-          const rank = king.color === 'w' ? '1' : '8'
-          const queenside = square === `b${rank}`
-          const rookFrom = queenside ? `a${rank}` : `h${rank}`
-          const rookTo = queenside ? `c${rank}` : `f${rank}`
-          const nextBoard = {
-            ...board,
-            [movingFrom]: null,
-            [square]: king,
-            [rookFrom]: null,
-            [rookTo]: { color: king.color, type: 'r' },
-          }
-          const nextCastling = king.color === 'w'
-            ? castling.replace(/K|Q/g, '')
-            : castling.replace(/k|q/g, '')
-          commit(nextBoard, king.color === 'w' ? 'b' : 'w', nextCastling || '-', enPassant)
-          setMovingFrom(null)
-          setLegalSquares([])
-          setLastModifiedSquare(square)
-          return
-        }
-
-        const move = chess.move({ from: movingFrom, to: square, promotion: 'q' })
-        if (!move) {
-          setMoveError(`${movingFrom} cannot move to ${square}.`)
-          setMovingFrom(null)
-          setLegalSquares([])
-          return
-        }
-        const nextState = {
-          board: boardFromMove(chess),
-          turn: chess.turn(),
-          castling: chess.fen().split(' ')[2],
-          enPassant: chess.fen().split(' ')[3],
-        }
-        commit(nextState.board, nextState.turn, nextState.castling, nextState.enPassant)
-        setLastModifiedSquare(square)
-        if (move.captured) {
-          const capturedPiece = { color: move.color === 'w' ? 'b' : 'w', type: move.captured }
-          if (move.color === 'w') setCapturedByWhite((items) => [...items, capturedPiece])
-          else setCapturedByBlack((items) => [...items, capturedPiece])
-        }
-      } catch {
-        setMoveError('This move is not legal in the current position.')
-      }
+    // If we clicked the piece we're already moving from, deselect.
+    if (movingFrom === square) {
       setMovingFrom(null)
       setLegalSquares([])
       return
     }
 
-    if (board[square]) {
-      const chess = new Chess(fen)
-      const piece = board[square]
-      if (piece.color !== chess.turn()) {
-        setMoveError(`It is ${chess.turn() === 'w' ? 'White' : 'Black'}'s turn to move.`)
+    // If we have a piece selected and click a legal destination, execute the move.
+    if (movingFrom) {
+      if (legalSquares.includes(square)) {
+        try {
+          const chess = new Chess(fen)
+          const m = chess.move({ from: movingFrom, to: square, promotion: 'q' })
+          if (!m) { setMoveError(`${movingFrom}→${square} is not legal.`); setMovingFrom(null); setLegalSquares([]); return }
+          const nextBoard = boardAfterMove(chess)
+          const [, , nextCastling, nextEp] = chess.fen().split(' ')
+          if (m.captured) {
+            const capturedPiece = { color: m.color === 'w' ? 'b' : 'w', type: m.captured }
+            if (m.color === 'w') setCapturedByWhite((c) => [...c, capturedPiece])
+            else setCapturedByBlack((c) => [...c, capturedPiece])
+          }
+          commit(nextBoard, chess.turn(), nextCastling, nextEp)
+        } catch {
+          setMoveError('That move is not legal in this position.')
+          setMovingFrom(null)
+          setLegalSquares([])
+        }
         return
       }
-      const destinations = getMoveDestinations(chess, board, square)
-      setMovingFrom(square)
-      setLegalSquares(destinations)
-      setLastModifiedSquare(square)
+
+      // Clicked a different piece of the same color — switch selection.
+      if (board[square]?.color === turn) {
+        const dests = getLegalDestinations(fen, square)
+        setMovingFrom(square)
+        setLegalSquares(dests)
+        return
+      }
+
+      // Clicked an opponent square that is not in legalSquares — just deselect.
+      setMovingFrom(null)
+      setLegalSquares([])
       return
     }
 
-    setMoveError('Select a piece first.')
+    // Nothing selected yet — select a piece.
+    if (board[square]) {
+      if (board[square].color !== turn) {
+        setMoveError(`It is ${turn === 'w' ? 'White' : 'Black'}'s turn to move.`)
+        return
+      }
+      const dests = getLegalDestinations(fen, square)
+      setMovingFrom(square)
+      setLegalSquares(dests)
+    }
   }
 
-  function boardFromMove(chess) {
-    const nextBoard = { ...board }
-    Object.keys(nextBoard).forEach((square) => {
-      if (!chess.get(square)) nextBoard[square] = null
-    })
-    chess.board().forEach((row, rowIndex) => {
-      const rank = 8 - rowIndex
-      row.forEach((piece, columnIndex) => {
-        if (piece) nextBoard[`${String.fromCharCode(97 + columnIndex)}${rank}`] = piece
-      })
-    })
-    return nextBoard
+  // ── What-if explore ───────────────────────────────────────────────────────
+
+  /**
+   * Apply a suggested UCI move temporarily without committing it to the
+   * board history.  Used by the "Explore" buttons in the analysis panels.
+   */
+  function exploreMove(uciMove) {
+    if (!uciMove || uciMove === '(none)') return
+    try {
+      const chess = new Chess(fen)
+      const m = chess.move({ from: uciMove.slice(0, 2), to: uciMove.slice(2, 4), promotion: uciMove[4] || 'q' })
+      if (!m) return
+      // Gap 10: store snapshot in ref (not state) so commit() can read it synchronously
+      if (!whatifMode) whatifBoardRef.current = snapshot(board, turn, castling, enPassant, capturedByWhite, capturedByBlack)
+      setWhatifMode(true)
+      setWhatifHighlights([uciMove.slice(0, 2), uciMove.slice(2, 4)])
+      setWhatifFen(chess.fen())
+
+      const [, wTurn, wCastling, wEp] = chess.fen().split(' ')
+      setBoard(boardAfterMove(chess))
+      setTurn(wTurn)
+      setCastling(wCastling)
+      setEnPassant(wEp)
+      setMovingFrom(null)
+      setLegalSquares([])
+    } catch { /* ignore invalid moves */ }
   }
+
+  function exitWhatif() {
+    const saved = whatifBoardRef.current
+    if (!saved) return
+    setBoard(saved.board)
+    setTurn(saved.turn)
+    setCastling(saved.castling)
+    setEnPassant(saved.enPassant)
+    setWhatifMode(false)
+    whatifBoardRef.current = null
+    setWhatifHighlights([])
+    setWhatifFen(null)
+    setMovingFrom(null)
+    setLegalSquares([])
+  }
+
+  // ── PGN import ────────────────────────────────────────────────────────────
+
+  function loadPgn() {
+    if (!pgnInput.trim()) { setFenMessage('Paste a PGN game above.'); return }
+    try {
+      const chess = new Chess()
+      chess.loadPgn(pgnInput)
+      const history = chess.history({ verbose: true })
+      if (!history.length) { setFenMessage('No moves found in the PGN.'); return }
+
+      // Replay from the start to collect FEN at every ply.
+      const replay = new Chess()
+      const moves = []
+      moves.push({ fen: replay.fen(), san: 'Start', moveNumber: 0, color: 'w' })
+      for (const h of history) {
+        const mn = replay.moveNumber()
+        const col = replay.turn()
+        replay.move({ from: h.from, to: h.to, promotion: h.promotion || 'q' })
+        moves.push({ fen: replay.fen(), san: h.san, moveNumber: mn, color: col })
+      }
+      setPgnMoves(moves)
+      setPgnCursor(0)
+      setShowPgnPanel(true)
+      jumpToPgnMove(moves, 0)
+      setFenMessage(`PGN loaded — ${history.length} move${history.length > 1 ? 's' : ''}.`)
+    } catch (e) {
+      setFenMessage(`PGN error: ${e.message}`)
+    }
+  }
+
+  function jumpToPgnMove(moves, index) {
+    const entry = moves[index]
+    if (!entry) return
+    try {
+      const state = fenToEditorState(entry.fen)
+      setBoard(state.board)
+      setTurn(state.turn)
+      setCastling(state.castling)
+      setEnPassant(state.enPassant)
+      setCapturedByWhite([])
+      setCapturedByBlack([])
+      setMovingFrom(null)
+      setLegalSquares([])
+      setMoveError('')
+      setPgnCursor(index)
+    } catch { /* ignore */ }
+  }
+
+  // ── Undo / Redo / Reset / Clear ───────────────────────────────────────────
 
   function undo() {
     if (!history.length) return
-    const previous = history[history.length - 1]
-    setFuture((items) => [snapshotOf(board, turn, castling, enPassant, capturedByWhite, capturedByBlack), ...items])
-    setHistory((items) => items.slice(0, -1))
-    setBoard(previous.board)
-    setTurn(previous.turn)
-    setCastling(previous.castling)
-    setEnPassant(previous.enPassant)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setPlacementArmed(false)
-    setMoveError('')
-    setCapturedByWhite(previous.capturedByWhite || [])
-    setCapturedByBlack(previous.capturedByBlack || [])
+    const prev = history[history.length - 1]
+    setFuture((f) => [snapshot(board, turn, castling, enPassant, capturedByWhite, capturedByBlack), ...f])
+    setHistory((h) => h.slice(0, -1))
+    setBoard(prev.board); setTurn(prev.turn); setCastling(prev.castling); setEnPassant(prev.enPassant)
+    setCapturedByWhite(prev.capturedByWhite || []); setCapturedByBlack(prev.capturedByBlack || [])
+    setMovingFrom(null); setLegalSquares([]); setMoveError('')
+    if (whatifMode) { setWhatifMode(false); whatifBoardRef.current = null; setWhatifHighlights([]); setWhatifFen(null) }
   }
 
   function redo() {
     if (!future.length) return
     const next = future[0]
-    setHistory((items) => [...items, snapshotOf(board, turn, castling, enPassant, capturedByWhite, capturedByBlack)])
-    setFuture((items) => items.slice(1))
-    setBoard(next.board)
-    setTurn(next.turn)
-    setCastling(next.castling)
-    setEnPassant(next.enPassant)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setPlacementArmed(false)
-    setMoveError('')
-    setCapturedByWhite(next.capturedByWhite || [])
-    setCapturedByBlack(next.capturedByBlack || [])
+    setHistory((h) => [...h, snapshot(board, turn, castling, enPassant, capturedByWhite, capturedByBlack)])
+    setFuture((f) => f.slice(1))
+    setBoard(next.board); setTurn(next.turn); setCastling(next.castling); setEnPassant(next.enPassant)
+    setCapturedByWhite(next.capturedByWhite || []); setCapturedByBlack(next.capturedByBlack || [])
+    setMovingFrom(null); setLegalSquares([]); setMoveError('')
   }
 
   function reset() {
     const next = createStartingBoard()
-    commit(next.board, next.turn, next.castling, next.enPassant)
-    setSelectedSquare(null)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setPlacementArmed(false)
-    setCapturedByWhite([])
-    setCapturedByBlack([])
-    setMoveError('')
+    setHistory([]); setFuture([])
+    setBoard(next.board); setTurn(next.turn); setCastling(next.castling); setEnPassant(next.enPassant)
+    setCapturedByWhite([]); setCapturedByBlack([])
+    setMovingFrom(null); setLegalSquares([]); setMoveError('')
+    setSelectedPiece(null); setEditorMode('move')
+    exitWhatifSilent()
   }
 
   function clear() {
-    commit({}, 'w', '-', '-')
-    setSelectedSquare(null)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setPlacementArmed(false)
-    setCapturedByWhite([])
-    setCapturedByBlack([])
-    setMoveError('')
+    setHistory([]); setFuture([])
+    setBoard({}); setTurn('w'); setCastling('-'); setEnPassant('-')
+    setCapturedByWhite([]); setCapturedByBlack([])
+    setMovingFrom(null); setLegalSquares([]); setMoveError('')
+    setSelectedPiece(null); setEditorMode('move')
+    exitWhatifSilent()
   }
+
+  function exitWhatifSilent() {
+    setWhatifMode(false); whatifBoardRef.current = null; setWhatifHighlights([]); setWhatifFen(null)
+  }
+
+  // ── FEN helpers ───────────────────────────────────────────────────────────
 
   function loadFen() {
     try {
-      const next = fenToEditorState(fenInput)
-      commit(next.board, next.turn, next.castling, next.enPassant)
+      const state = fenToEditorState(fenInput.trim())
+      commit(state.board, state.turn, state.castling, state.enPassant)
+      setCapturedByWhite([]); setCapturedByBlack([])
+      setSelectedPiece(null); setEditorMode('move')
       setFenMessage('Position loaded.')
-      setMovingFrom(null)
-      setLegalSquares([])
-      setPlacementArmed(false)
-      setMoveError('')
-      setAttackAnalysis(null)
-      setDefenceAnalysis(null)
-      setAttackSquares([])
-      setDefenceSquares([])
-      setRecommendedMove(null)
-    } catch (error) {
-      setFenMessage(error.message)
-    }
+    } catch (e) { setFenMessage(e.message) }
   }
 
   async function copyFen() {
-    try {
-      await navigator.clipboard.writeText(fen)
-      setFenMessage('FEN copied to clipboard.')
-    } catch {
-      setFenMessage('Clipboard access was unavailable.')
-    }
+    try { await navigator.clipboard.writeText(fen); setFenMessage('FEN copied.') }
+    catch { setFenMessage('Clipboard access unavailable.') }
   }
+
+  // ── Palette helpers ───────────────────────────────────────────────────────
 
   function selectPalettePiece(piece) {
-    setSelectedPiece(piece)
-    setEditorMode('place')
-    setPlacementArmed(true)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setMoveError('')
+    setSelectedPiece(piece); setEditorMode('place'); setMovingFrom(null); setLegalSquares([]); setMoveError('')
   }
-
   function selectEraseMode() {
-    setSelectedPiece(null)
-    setEditorMode('erase')
-    setPlacementArmed(false)
-    setMovingFrom(null)
-    setLegalSquares([])
-    setMoveError('')
+    setSelectedPiece(null); setEditorMode('erase'); setMovingFrom(null); setLegalSquares([]); setMoveError('')
   }
 
-  function getMoveDestinations(chess, board, square) {
-    try {
-      const moves = chess.moves({ square, verbose: true })
-      if (moves.length) return moves.map((move) => move.to)
-    } catch {
-      // Fall through to editor geometry validation below.
-    }
+  // ── Derived display values ────────────────────────────────────────────────
 
-    const piece = board[square]
-    if (!piece) return []
+  const attackClass = classifyAttack(attackAnalysis, turn)
+  const defenceClass = classifyDefence(defenceAnalysis, position, turn)
 
-    const file = square.charCodeAt(0) - 97
-    const rank = Number(square[1])
-    const directions = {
-      n: [[1, 2], [2, 1], [-1, 2], [-2, 1], [1, -2], [2, -1], [-1, -2], [-2, -1]],
-      k: [[1, 1], [1, 0], [1, -1], [0, 1], [0, -1], [-1, 1], [-1, 0], [-1, -1]],
-    }
-    const destinations = [...new Set([
-        ...getMoveDestinations(chess, board, square),
-        ...getCustomCastlingMoves(chess, board, square, castling),
-      ])]
+  const isAnalyzing = engineStatus === 'analyzing'
+  const analysisStatusLabel = isAnalyzing ? 'Reanalysing position…' : engineStatus === 'ready' ? 'Ready' : engineStatus === 'loading' ? 'Loading engine…' : 'Engine error'
 
-    function addSliding(dx, dy, repeat) {
-      let x = file
-      let y = rank
-      for (let step = 0; step < repeat; step += 1) {
-        x += dx
-        y += dy
-        if (x < 0 || x > 7 || y < 1 || y > 8) break
-        const target = `${String.fromCharCode(97 + x)}${y}`
-        const occupant = board[target]
-        if (!occupant) destinations.push(target)
-        else {
-          if (occupant.color !== piece.color) destinations.push(target)
-          break
-        }
-      }
-    }
-
-    if (piece.type === 'n') {
-      directions.n.forEach(([dx, dy]) => {
-        const x = file + dx
-        const y = rank + dy
-        if (x >= 0 && x <= 7 && y >= 1 && y <= 8) {
-          const target = `${String.fromCharCode(97 + x)}${y}`
-          if (board[target]?.color !== piece.color) destinations.push(target)
-        }
-      })
-    } else if (piece.type === 'k') {
-      directions.k.forEach(([dx, dy]) => {
-        const x = file + dx
-        const y = rank + dy
-        if (x >= 0 && x <= 7 && y >= 1 && y <= 8) {
-          const target = `${String.fromCharCode(97 + x)}${y}`
-          if (board[target]?.color !== piece.color) destinations.push(target)
-        }
-      })
-    } else if (piece.type === 'b' || piece.type === 'r' || piece.type === 'q') {
-      const dirs = []
-      if (piece.type !== 'b') dirs.push([1, 0], [-1, 0], [0, 1], [0, -1])
-      if (piece.type !== 'r') dirs.push([1, 1], [1, -1], [-1, 1], [-1, -1])
-      dirs.forEach(([dx, dy]) => addSliding(dx, dy, 7))
-    } else if (piece.type === 'p') {
-      const step = piece.color === 'w' ? 1 : -1
-      const start = piece.color === 'w' ? 2 : 7
-      const forward = `${String.fromCharCode(97 + file)}${rank + step}`
-      if (rank + step >= 1 && rank + step <= 8 && !board[forward]) {
-        destinations.push(forward)
-        const double = `${String.fromCharCode(97 + file)}${rank + 2 * step}`
-        if (rank === start && !board[double]) destinations.push(double)
-      }
-      ;[-1, 1].forEach((dx) => {
-        const x = file + dx
-        const y = rank + step
-        if (x >= 0 && x <= 7 && y >= 1 && y <= 8) {
-          const target = `${String.fromCharCode(97 + x)}${y}`
-          if (board[target]?.color && board[target].color !== piece.color) destinations.push(target)
-        }
-      })
-    }
-
-    return [...new Set(destinations)]
-  }
-
-  function formatPv(fen, pv) {
-    if (!pv?.length) return ''
-    try {
-      const chess = new Chess(fen)
-      const moves = pv.slice(0, 12).map((uciMove) => {
-        const from = uciMove.slice(0, 2)
-        const to = uciMove.slice(2, 4)
-        const promotion = uciMove[4]
-        const move = chess.move({ from, to, promotion })
-        return move ? move.san : uciMove
-      })
-      return moves.join(' · ')
-    } catch {
-      return pv.join(' ')
-    }
-  }
-
-  function formatEvaluation(analysis) {
-    if (!analysis) return '—'
-    if (analysis.mate !== null && Number.isFinite(analysis.mate)) {
-      return analysis.mate > 0 ? `M${analysis.mate}` : `-M${Math.abs(analysis.mate)}`
-    }
-    if (typeof analysis.evaluation === 'number' && Number.isFinite(analysis.evaluation)) {
-      return `${analysis.evaluation >= 0 ? '+' : ''}${analysis.evaluation.toFixed(2)}`
-    }
-    return '—'
-  }
-
-  function getMateLabel(analysis) {
-    if (!analysis || analysis.mate === null || !Number.isFinite(analysis.mate)) return 'Not found'
-    if (analysis.mate > 0) return `Mate in ${analysis.mate}`
-    return `Opponent mates in ${Math.abs(analysis.mate)}`
-  }
-
-  function pvSquares(fen, pv) {
-    if (!pv?.length) return []
-    try {
-      const chess = new Chess(fen)
-      const squares = []
-      for (const uciMove of pv.slice(0, 8)) {
-        const from = uciMove.slice(0, 2)
-        const to = uciMove.slice(2, 4)
-        squares.push(from, to)
-        const move = chess.move({ from, to, promotion: uciMove[4] })
-        if (!move) break
-      }
-      return [...new Set(squares)]
-    } catch {
-      return []
-    }
-  }
-
-  function friendlyMove(fen, uciMove) {
-    if (!uciMove) return 'Calculating'
-    try {
-      const chess = new Chess(fen)
-      const from = uciMove.slice(0, 2)
-      const to = uciMove.slice(2, 4)
-      const piece = chess.get(from)
-      const move = chess.move({ from, to, promotion: uciMove[4] })
-      if (!move) return uciMove
-      const names = { p: 'Pawn', n: 'Knight', b: 'Bishop', r: 'Rook', q: 'Queen', k: 'King' }
-      const name = piece ? names[piece.type] : 'Piece'
-      return `${name} moves to ${to}${move.san.includes('#') ? ' — checkmate' : move.san.includes('+') ? ' — check' : ''}`
-    } catch {
-      return uciMove
-    }
-  }
-
-  const [endgamePopup, setEndgamePopup] = useState(null)
-
-  useEffect(() => {
-    if (!position.valid) {
-      setEndgamePopup(null)
-      return
-    }
-    if (position.checkmate) {
-      const loser = turn === 'w' ? 'White' : 'Black'
-      const winner = turn === 'w' ? 'Black' : 'White'
-      setEndgamePopup({ type: 'checkmate', title: 'Checkmate', message: `${winner} wins — ${loser} is checkmated.` })
-    } else if (position.stalemate) {
-      setEndgamePopup({ type: 'stalemate', title: 'Stalemate', message: 'The match is drawn — the player to move has no legal move and is not in check.' })
-    } else if (position.draw) {
-      setEndgamePopup({ type: 'draw', title: 'Draw', message: 'The position is drawn by chess draw rules.' })
-    } else {
-      setEndgamePopup(null)
-    }
-  }, [fen, position.valid, position.checkmate, position.stalemate, position.draw, turn])
-
-  const [boardOrientation, setBoardOrientation] = useState('w')
-  const positionGenerationRef = useRef(0)
-  const conditionalTimersRef = useRef([])
-  const [conditionalAnalysis, setConditionalAnalysis] = useState([])
-
-  useEffect(() => {
-    positionGenerationRef.current += 1
-    conditionalTimersRef.current.forEach((timer) => window.clearTimeout(timer))
-    conditionalTimersRef.current = []
-    setConditionalAnalysis([])
-  }, [board, turn, castling, enPassant])
-
-  useEffect(() => {
-    if (engineStatus !== 'ready' || !attackAnalysis) return
-    const generation = positionGenerationRef.current
-    analyseConditionalReplies(fen, generation)
-    return () => {
-      window.clearTimeout()
-    }
-  }, [attackAnalysis, engineStatus, fen])
-
-  function analyseConditionalReplies(currentFen, generation) {
-    try {
-      const chess = new Chess(currentFen)
-      const replies = chess.moves({ verbose: true }).slice(0, 3)
-      replies.forEach((reply, index) => {
-        const timer = window.setTimeout(() => {
-          if (positionGenerationRef.current !== generation) return
-          const branch = new Chess(currentFen)
-          const move = branch.move({ from: reply.from, to: reply.to, promotion: reply.promotion || 'q' })
-          if (!move) return
-
-          const branchMoves = branch.moves({ verbose: true })
-          let mateMove = null
-          let mate = null
-          for (const candidate of branchMoves.slice(0, 12)) {
-            const test = new Chess(branch.fen())
-            const played = test.move({ from: candidate.from, to: candidate.to, promotion: candidate.promotion || 'q' })
-            if (played && test.isCheckmate()) {
-              mateMove = played.san
-              mate = 2
-              break
-            }
-          }
-
-          setConditionalAnalysis((current) => [...current.filter((item) => item.opponentMove !== move.san).slice(0, 5), {
-            opponentMove: move.san,
-            mate,
-            mateMove,
-            avoids: mateMove === null,
-          }])
-        }, 900 + index * 250)
-        conditionalTimersRef.current.push(timer)
-      })
-    } catch {
-      setConditionalAnalysis([])
-    }
-  }
+  // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="app">
-      <div className="editor">
-        <div className="board">
+    <div className="app-shell">
+      {/* Top bar */}
+      <header className="topbar">
+        <div className="brand-mark" aria-hidden="true">♟</div>
+        <div>
+          <h1>Chess Mate Finder</h1>
+          <p>Interactive position editor &amp; Stockfish-powered analysis</p>
+        </div>
+        <div className="engine-pill">
+          <span style={{ background: engineStatus === 'ready' ? '#67d9a2' : engineStatus === 'analyzing' ? '#f0c060' : engineStatus === 'error' ? '#d96060' : '#69778a' }} />
+          {analysisStatusLabel}
+        </div>
+      </header>
+
+      {/* Main workspace */}
+      <div className="workspace">
+
+        {/* ── Left column: board + controls ── */}
+        <div className="board-column">
+
+          {/* What-if banner */}
+          {whatifMode && (
+            <div className="whatif-banner">
+              <span>🔍 Exploring suggested move — board is not changed.</span>
+              <button type="button" onClick={exitWhatif}>← Return to position</button>
+            </div>
+          )}
+
+          <div className="board-toolbar">
+            <div>
+              <div className="section-kicker">Position</div>
+              <h2>Board Editor</h2>
+            </div>
+            <div className="board-orientation-toggle">
+              <span>Flip:</span>
+              <button type="button" className={boardOrientation === 'w' ? 'active' : ''} onClick={() => setBoardOrientation('w')} title="White at bottom">♔ White</button>
+              <button type="button" className={boardOrientation === 'b' ? 'active' : ''} onClick={() => setBoardOrientation('b')} title="Black at bottom">♚ Black</button>
+            </div>
+          </div>
+
           <ChessBoard
             board={board}
-            onSquareClick={handleSquareClick}
-            selectedSquare={selectedSquare}
-            legalSquares={legalSquares}
             movingFrom={movingFrom}
-            checkedKing={checkedKing}
+            legalSquares={legalSquares}
             attackSquares={attackSquares}
             defenceSquares={defenceSquares}
-            recommendedMove={recommendedMove}
+            recommendedMove={whatifMode ? null : recommendedMove}
             orientation={boardOrientation}
+            checkedKing={checkedKing}
+            whatiIfHighlights={whatifHighlights}
+            onSquareClick={handleSquareClick}
           />
-        </div>
-        <div className="controls">
-          <div className="row position-controls">
+
+          {/* Board controls */}
+          <div className="board-actions">
             <button
               type="button"
               className="side-toggle"
-              onClick={() => {
-                commit(board, turn === 'w' ? 'b' : 'w', castling, enPassant)
-                setMovingFrom(null)
-                setLegalSquares([])
-                setMoveError('')
-              }}
+              title="Switch side to move"
+              onClick={() => commit(board, turn === 'w' ? 'b' : 'w', castling, enPassant)}
             >
-              <span className={turn === 'w' ? 'turn-dot white' : 'turn-dot'} />
+              <span className={`turn-dot ${turn === 'w' ? 'white' : ''}`} />
               {turn === 'w' ? 'White to move' : 'Black to move'}
             </button>
+            <button type="button" onClick={undo} disabled={!history.length} title="Undo">↩ Undo</button>
+            <button type="button" onClick={redo} disabled={!future.length} title="Redo">↪ Redo</button>
+            <button type="button" className="reset-button" onClick={reset} title="Reset to starting position">⟳ Reset</button>
+            <button type="button" onClick={clear} title="Clear board">✕ Clear</button>
+          </div>
+
+          {/* Editor mode + palette */}
+          <div className="editor-toolbar">
             <div className="editor-mode-controls">
-              <button type="button" className={editorMode === 'place' ? 'active' : ''} onClick={() => { setEditorMode('place'); setPlacementArmed(Boolean(selectedPiece)); setMovingFrom(null); setLegalSquares([]) }}>Place</button>
-              <button type="button" className={editorMode === 'move' ? 'active' : ''} onClick={() => { setEditorMode('move'); setPlacementArmed(false); setMovingFrom(null); setLegalSquares([]) }}>Move</button>
-              <button type="button" className={editorMode === 'erase' ? 'active' : ''} onClick={selectEraseMode}>Erase</button>
+              <button
+                type="button"
+                className={editorMode === 'move' ? 'active' : ''}
+                onClick={() => { setEditorMode('move'); setMovingFrom(null); setLegalSquares([]) }}
+              >Move</button>
+              <button
+                type="button"
+                className={editorMode === 'place' ? 'active' : ''}
+                onClick={() => setEditorMode('place')}
+              >Place</button>
+              <button
+                type="button"
+                className={editorMode === 'erase' ? 'active' : ''}
+                onClick={selectEraseMode}
+              >Erase</button>
             </div>
           </div>
-          <div className="row">
-            <button onClick={undo} disabled={!history.length}>Undo</button>
-            <button onClick={redo} disabled={!future.length}>Redo</button>
-            <button onClick={reset}>Reset</button>
-            <button onClick={clear}>Clear</button>
+
+          {editorMode === 'place' && (
+            <div className="palettes">
+              <PiecePalette color="w" selectedPiece={selectedPiece} onSelect={selectPalettePiece} onRemove={selectEraseMode} />
+              <PiecePalette color="b" selectedPiece={selectedPiece} onSelect={selectPalettePiece} onRemove={selectEraseMode} />
+            </div>
+          )}
+
+          {/* Error / message */}
+          {moveError && <div className="move-error" role="alert">{moveError}</div>}
+
+          {/* Captured pieces */}
+          <div className="captured-panel">
+            <div>
+              <span>Captured by White</span>
+              <strong>{capturedByWhite.length ? capturedByWhite.map((p) => pieceSymbol(p)).join(' ') : '—'}</strong>
+            </div>
+            <div>
+              <span>Captured by Black</span>
+              <strong>{capturedByBlack.length ? capturedByBlack.map((p) => pieceSymbol(p)).join(' ') : '—'}</strong>
+            </div>
           </div>
-          <div className="row">
+
+          {/* Analysis strength */}
+          <div className="settings-row">
+            <label htmlFor="strength-select">Analysis depth</label>
             <select
+              id="strength-select"
               value={analysisStrength}
               onChange={(e) => setAnalysisStrength(e.target.value)}
-              disabled={engineStatus !== 'ready'}
+              disabled={isAnalyzing}
             >
               <option value="quick">Quick (8-ply)</option>
               <option value="standard">Standard (12-ply)</option>
               <option value="deep">Deep (18-ply)</option>
             </select>
+            <span className="depth-badge">Depth: {engineDepth || '—'}</span>
           </div>
-          <div className="row fen-controls">
-            <input
-              type="text"
-              value={fenInput}
-              onChange={(event) => setFenInput(event.target.value)}
-              placeholder="Paste FEN"
-              aria-label="FEN input"
+
+          {/* FEN controls */}
+          <div className="fen-card">
+            <div className="fen-heading">
+              <span>FEN</span>
+              <button type="button" onClick={copyFen}>Copy current FEN</button>
+            </div>
+            <textarea
+              readOnly
+              value={fen}
+              aria-label="Current position FEN"
+              rows={2}
             />
-            <button onClick={loadFen}>Load FEN</button>
-            <button onClick={copyFen}>Copy FEN</button>
+            <div className="fen-import-row">
+              <input
+                type="text"
+                value={fenInput}
+                onChange={(e) => setFenInput(e.target.value)}
+                placeholder="Paste a FEN to load…"
+                aria-label="FEN import"
+                onKeyDown={(e) => e.key === 'Enter' && loadFen()}
+              />
+              <button type="button" onClick={loadFen}>Load</button>
+            </div>
+            {fenMessage && <div className="message">{fenMessage}</div>}
           </div>
-          <div className="row">
-            <div><span>Engine</span><strong>{engineStatus === 'analyzing' ? 'Reanalysing position…' : engineStatus === 'ready' ? 'Ready' : engineStatus === 'loading' ? 'Loading engine…' : 'Error'}</strong></div>
-            <div><span>Depth</span><strong>{engineDepth || '—'}</strong></div>
+
+          {/* PGN controls */}
+          <div className="fen-card pgn-card">
+            <div className="fen-heading">
+              <span>PGN Import</span>
+              <button type="button" onClick={() => setShowPgnPanel((v) => !v)}>
+                {showPgnPanel ? 'Hide moves' : 'Show moves'}
+              </button>
+            </div>
+            <textarea
+              value={pgnInput}
+              onChange={(e) => setPgnInput(e.target.value)}
+              placeholder="Paste a PGN game here…"
+              aria-label="PGN input"
+              rows={3}
+            />
+            <div className="fen-footer">
+              <button type="button" onClick={loadPgn}>Load PGN</button>
+              <span>Analyses each position with Stockfish</span>
+            </div>
+            {showPgnPanel && pgnMoves.length > 0 && (
+              <div className="pgn-move-list">
+                {pgnMoves.map((entry, i) => (
+                  <button
+                    type="button"
+                    key={i}
+                    className={`pgn-move ${pgnCursor === i ? 'active' : ''}`}
+                    onClick={() => jumpToPgnMove(pgnMoves, i)}
+                  >
+                    {entry.moveNumber > 0 ? `${entry.moveNumber}${entry.color === 'w' ? '.' : '…'} ` : ''}{entry.san}
+                  </button>
+                ))}
+              </div>
+            )}
+            {showPgnPanel && pgnMoves.length > 0 && (
+              <div className="pgn-nav">
+                <button type="button" onClick={() => jumpToPgnMove(pgnMoves, 0)} disabled={pgnCursor <= 0}>⏮</button>
+                <button type="button" onClick={() => jumpToPgnMove(pgnMoves, pgnCursor - 1)} disabled={pgnCursor <= 0}>◀</button>
+                <span>{pgnCursor} / {pgnMoves.length - 1}</span>
+                <button type="button" onClick={() => jumpToPgnMove(pgnMoves, pgnCursor + 1)} disabled={pgnCursor >= pgnMoves.length - 1}>▶</button>
+                <button type="button" onClick={() => jumpToPgnMove(pgnMoves, pgnMoves.length - 1)} disabled={pgnCursor >= pgnMoves.length - 1}>⏭</button>
+              </div>
+            )}
           </div>
-          {moveError && <div className="error">{moveError}</div>}
-          {fenMessage && <div className="message">{fenMessage}</div>}
+
+          {/* Position validity */}
+          {!position.valid && position.errors?.length > 0 && (
+            <div className="error-box" role="alert">
+              <strong>Invalid position:</strong>
+              {position.errors.map((e, i) => <div key={i}>{e}</div>)}
+            </div>
+          )}
+        </div>
+
+        {/* ── Right column: analysis ── */}
+        <div className="analysis-column">
+
+          {/* Status card */}
+          <div className="status-card">
+            <div className="status-grid">
+              <div>
+                <span>Side to move</span>
+                <strong>{turn === 'w' ? '♔ White' : '♚ Black'}</strong>
+              </div>
+              <div>
+                <span>Position</span>
+                <strong className={position.valid ? 'valid' : 'invalid'}>{position.valid ? '✓ Valid' : '✗ Invalid'}</strong>
+              </div>
+              <div>
+                <span>Engine</span>
+                <strong>{analysisStatusLabel}</strong>
+              </div>
+              <div>
+                <span>Depth</span>
+                <strong>{engineDepth || '—'}</strong>
+              </div>
+            </div>
+            {position.valid && position.errors?.length === 0 && position.check && (
+              <div className="warning-box">⚠ {turn === 'w' ? 'White' : 'Black'} king is in check.</div>
+            )}
+          </div>
+
+          {/* ── Attack panel ── */}
+          <section className="analysis-panel attack-panel">
+            <div className="panel-heading">
+              <span>⚔ Attack</span>
+              <span className={`panel-badge ${isAnalyzing ? 'analyzing' : attackAnalysis?.status === 'complete' ? 'complete' : ''}`}>
+                {isAnalyzing ? 'Analysing…' : attackAnalysis?.status === 'complete' ? 'Complete' : 'Waiting'}
+              </span>
+            </div>
+
+            {attackAnalysis ? (
+              <div className="live-result">
+
+                {/* Best move headline */}
+                <div className="best-move-card">
+                  <span className="result-label">BEST MOVE</span>
+                  <strong>{friendlyMove(fen, attackAnalysis.bestMove)}</strong>
+                  {tacticalLabel && <span className="tactic-badge">{tacticalLabel}</span>}
+                  {attackClass && <p className="attack-class-label">{attackClass.detail}</p>}
+                </div>
+
+                {/* Metrics row */}
+                <div className="analysis-metrics">
+                  <div>
+                    <span>Evaluation</span>
+                    {/* Gap 8: check .mate directly — evaluation is a string "M3" when mating */}
+                    <strong style={{ color: (attackAnalysis.mate !== null && attackAnalysis.mate > 0) || (typeof attackAnalysis.evaluation === 'number' && attackAnalysis.evaluation > 0) ? '#67d9a2' : '#ef8a8a' }}>
+                      {formatEval(attackAnalysis)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Depth</span>
+                    <strong>{attackAnalysis.depth}</strong>
+                  </div>
+                  <div>
+                    <span>Mate</span>
+                    <strong>{attackAnalysis.mate !== null ? (attackAnalysis.mate > 0 ? `M${attackAnalysis.mate}` : `Opp M${Math.abs(attackAnalysis.mate)}`) : '—'}</strong>
+                  </div>
+                </div>
+
+                {/* PV */}
+                {attackAnalysis.pv?.length > 0 && (
+                  <div className="pv-card">
+                    <span>PRINCIPAL VARIATION</span>
+                    <p>{formatPv(fen, attackAnalysis.pv)}</p>
+                  </div>
+                )}
+
+                {/* Gap 6: explicit "no forced mate" message when engine finishes and finds none */}
+                {attackAnalysis.status === 'complete' && (attackAnalysis.mate === null || attackAnalysis.mate === 0) && (
+                  <div className="no-mate-note">
+                    No forced mate found within the current search. The best available move is shown above.
+                  </div>
+                )}
+
+                {/* Forced mate callout */}
+                {attackAnalysis.mate !== null && attackAnalysis.mate > 0 && (
+                  <div className="mate-callout">
+                    <span>FORCED CHECKMATE</span>
+                    <strong>{turn === 'w' ? 'White' : 'Black'} has Forced Mate in {attackAnalysis.mate}</strong>
+                    {forcedProof && (
+                      <p className="proof-line">
+                        Verified by local search: Mate in {forcedProof.mateIn} — {forcedProof.pv.join(' · ')}
+                      </p>
+                    )}
+                    {attackAnalysis.bestMove && (
+                      <button
+                        type="button"
+                        className="explore-button"
+                        onClick={() => exploreMove(attackAnalysis.bestMove)}
+                      >
+                        🔍 Explore this move
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Candidate moves */}
+                {attackAnalysis.candidates?.length > 1 && (
+                  <div className="candidate-card">
+                    <span>TOP CANDIDATE MOVES</span>
+                    {attackAnalysis.candidates.slice(0, 3).map((c) => {
+                      const mv = c.pv?.[0]
+                      // Gap 9: label whether the candidate creates or prevents a mate threat
+                      const createsMate = c.mate !== null && c.mate > 0
+                      const preventsMate = defenceClass?.category === 'mated' && c.mate !== null && c.mate >= 0
+                      return (
+                        <div className="candidate-row" key={`${c.multipv}-${mv}`}>
+                          <div>
+                            <strong>{mv ? uciToSan(fen, mv) : `Candidate ${c.multipv}`}</strong>
+                            {createsMate && <span className="mate-tag">M{Math.abs(c.mate)}</span>}
+                            {!createsMate && preventsMate && <span className="defend-tag">Defends</span>}
+                          </div>
+                          <div className="candidate-right">
+                            <span>{formatEval(c)}</span>
+                            {mv && (
+                              <button type="button" className="explore-btn-sm" onClick={() => exploreMove(mv)} title="Explore">🔍</button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {/* Conditional mating opportunities */}
+                {conditionalProofs.length > 0 && (
+                  <div className="conditional-card">
+                    <span>CONDITIONAL MATING OPPORTUNITIES</span>
+                    <p className="conditional-note">These mates depend on the opponent making a specific mistake. They are <em>not</em> guaranteed forced mates.</p>
+                    {conditionalProofs.map((cp, i) => (
+                      <div className="conditional-row" key={i}>
+                        {/* Gap 4: show the full sequence, not just the count */}
+                        <strong>
+                          {cp.firstMove}
+                          {cp.exampleReply ? ` → if ${cp.exampleReply} → ` : ' → '}
+                          {cp.matePv.slice(0, 6).join(' · ')}
+                          {cp.matePv.length > 6 ? '…' : ''}
+                          <span className="cond-mate-dist"> (Mate in {cp.mateIn})</span>
+                        </strong>
+                        <p>
+                          Loses for opponent: {cp.opponentRepliesThatLose.join(', ') || '—'}
+                          {' · '}
+                          Avoids: {cp.opponentRepliesThatAvoid.slice(0, 3).join(', ') || 'none found'}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+              </div>
+            ) : (
+              <div className="empty-result">
+                <div className="empty-icon">{position.checkmate ? '♛' : '⚔'}</div>
+                <h3>{position.checkmate ? 'Checkmate' : position.stalemate ? 'Stalemate' : 'Attack Analysis'}</h3>
+                <p>{position.checkmate ? 'The game is over.' : position.stalemate ? 'No legal moves, no check.' : position.valid ? (isAnalyzing ? 'Reanalysing position…' : 'Waiting for engine…') : 'Load a valid position first.'}</p>
+              </div>
+            )}
+          </section>
+
+          {/* ── Defence panel ── */}
+          <section className="analysis-panel defence-panel">
+            <div className="panel-heading">
+              <span>🛡 Defence</span>
+              <span className={`panel-badge ${position.check ? 'danger' : defenceClass?.category === 'mated' ? 'danger' : ''}`}>
+                {position.checkmate ? 'Checkmate' : position.check ? 'In Check' : defenceClass?.category === 'mated' ? 'Threat' : 'Monitoring'}
+              </span>
+            </div>
+
+            <div className="defence-live">
+              {/* King safety status */}
+              {defenceClass && (
+                <div className={`defence-status ${['check', 'mated', 'checkmate'].includes(defenceClass.category) ? 'king-in-check' : ''}`}>
+                  <span className="result-label">KING SAFETY</span>
+                  <strong>{defenceClass.label}</strong>
+                  <p>{defenceClass.detail}</p>
+                </div>
+              )}
+
+              {/* Gap 5: render the opponent's mating line from defenceFen (opponent to move),
+                  but label whose move each is so it reads naturally */}
+              {defenceAnalysis?.pv?.length > 0 && defenceAnalysis.mate !== null && defenceAnalysis.mate > 0 && (
+                <div className="pv-card threat-pv">
+                  <span>OPPONENT'S MATING LINE</span>
+                  <p>{formatPv(defenceFen, defenceAnalysis.pv)}</p>
+                </div>
+              )}
+
+              {/* Gap 7: show opponent's top candidate attacking lines */}
+              {defenceAnalysis?.candidates?.length > 1 && defenceAnalysis.mate !== null && defenceAnalysis.mate > 0 && (
+                <div className="candidate-card threat-candidates">
+                  <span>OPPONENT'S TOP ATTACKING LINES</span>
+                  {defenceAnalysis.candidates.slice(0, 3).map((c) => {
+                    const mv = c.pv?.[0]
+                    return (
+                      <div className="candidate-row" key={`opp-${c.multipv}-${mv}`}>
+                        <div>
+                          <strong>{mv ? uciToSan(defenceFen, mv) : `Line ${c.multipv}`}</strong>
+                          {c.mate !== null && c.mate > 0 && <span className="mate-tag danger-tag">M{c.mate}</span>}
+                        </div>
+                        <span>{formatEval(c)}</span>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {/* Gap 1: best DEFENSIVE move = attackAnalysis.bestMove (user's best reply in their own position).
+                  defenceAnalysis.bestMove is the OPPONENT's first attacking move — don't show it here as a defensive suggestion. */}
+              {defenceClass?.category === 'mated' && attackAnalysis?.bestMove && (
+                <div className="defence-move-card">
+                  <span className="result-label">BEST DEFENSIVE MOVE</span>
+                  <strong>{friendlyMove(fen, attackAnalysis.bestMove)}</strong>
+                  <p className="defence-hint">This is your strongest reply according to engine analysis.</p>
+                  <button type="button" className="explore-button" onClick={() => exploreMove(attackAnalysis.bestMove)}>
+                    🔍 Explore this defence
+                  </button>
+                </div>
+              )}
+
+              {/* Gap 2: "can the position be saved?" */}
+              {defenceClass?.category === 'mated' && attackAnalysis?.status === 'complete' && (
+                <div className={`saveable-note ${attackAnalysis.mate !== null && attackAnalysis.mate < 0 ? 'unsaveable' : 'saveable'}`}>
+                  {attackAnalysis.mate !== null && attackAnalysis.mate < 0
+                    ? `⚠ Position may not be saveable — opponent has forced mate in ${Math.abs(attackAnalysis.mate)} within the configured search.`
+                    : '✓ A defensive resource exists within the configured search. Play carefully.'}
+                </div>
+              )}
+
+              {/* Candidate defensive moves from attack analysis — your legal options */}
+              {defenceClass?.category === 'mated' && attackAnalysis?.candidates?.length > 1 && (
+                <div className="candidate-card">
+                  <span>YOUR CANDIDATE REPLIES</span>
+                  {attackAnalysis.candidates.slice(0, 3).map((c) => {
+                    const mv = c.pv?.[0]
+                    // Gap 9 (defence side): tag if this candidate prevents the forced mate
+                    const preventsMate = c.mate === null || c.mate >= 0
+                    return (
+                      <div className="candidate-row" key={`def-${c.multipv}-${mv}`}>
+                        <div>
+                          <strong>{mv ? uciToSan(fen, mv) : `Option ${c.multipv}`}</strong>
+                          {preventsMate && <span className="defend-tag">Defends</span>}
+                        </div>
+                        <div className="candidate-right">
+                          <span>{formatEval(c)}</span>
+                          {mv && <button type="button" className="explore-btn-sm" onClick={() => exploreMove(mv)}>🔍</button>}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+
+              {!defenceAnalysis && position.valid && !position.checkmate && (
+                <p className="muted-note">{isAnalyzing ? 'Calculating defensive threats…' : 'No threat analysis available yet.'}</p>
+              )}
+
+              {/* Safe position message */}
+              {defenceClass?.category === 'safe' && defenceAnalysis?.status === 'complete' && (
+                <div className="safe-note">
+                  ✓ No forced mate found against your king within the configured search.
+                </div>
+              )}
+
+              <div className="defending-side">
+                Defending: <strong>{turn === 'w' ? '♔ White' : '♚ Black'}</strong>
+              </div>
+            </div>
+          </section>
+
         </div>
       </div>
-      {editorMode === 'place' && (
-        <div className="palette">
-          <PiecePalette color="w" selectedPiece={selectedPiece} onSelect={selectPalettePiece} onRemove={selectEraseMode} />
-          <PiecePalette color="b" selectedPiece={selectedPiece} onSelect={selectPalettePiece} onRemove={selectEraseMode} />
-        </div>
-      )}
-      <section className="analysis-panel attack-panel">
-        <div className="panel-heading"><span>Attack</span><span className="panel-badge">{attackAnalysis?.status === 'complete' ? 'Complete' : engineStatus === 'analyzing' ? 'Analyzing' : 'Waiting'}</span></div>
-        {attackAnalysis ? (
-          <div className="live-result">
-            <div className="best-move-card">
-              <span className="result-label">BEST MOVE</span>
-              <strong>{attackAnalysis.bestMove ? friendlyMove(fen, attackAnalysis.bestMove) : 'Calculating'}</strong>
-              <p>Recommended move: {formatPv(fen, [attackAnalysis.bestMove])}</p>
-              <p>Recommended attacking continuation</p>
-            </div>
-            <div className="analysis-metrics">
-              <div><span>Evaluation</span><strong>{formatEvaluation(attackAnalysis)}</strong></div>
-              <div><span>Search depth</span><strong>{attackAnalysis.depth}</strong></div>
-              <div><span>Forced mate</span><strong>{getMateLabel(attackAnalysis)}</strong></div>
-            </div>
-            <div className="pv-card"><span>PRINCIPAL VARIATION</span><p>{formatPv(fen, attackAnalysis.pv)}</p></div>
-            {attackAnalysis.mate !== null && attackAnalysis.mate > 0 && (
-              <div className="mate-callout">
-                <span>FORCED CHECKMATE</span>
-                <strong>{classifyMate(attackAnalysis, turn).label}</strong>
-              </div>
-            )}
-            {attackAnalysis.candidates?.length > 0 && (
-              <div className="candidate-card">
-                <span>TOP CANDIDATE MOVES</span>
-                {attackAnalysis.candidates.slice(0, 3).map((candidate, index) => {
-                  const pvMove = candidate.pv?.[0]
-                  return (
-                    <div className="candidate-row" key={`${candidate.multipv}-${pvMove}`}>
-                      <strong>{pvMove ? formatPv(fen, [pvMove]) : `Candidate ${index + 1}`}</strong>
-                      <span>{candidate.mate !== null ? getMateLabel(candidate) : formatEvaluation(candidate)}</span>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-            {forcedProof && (
-              <div className="mate-callout">
-                <span>FORCED CHECKMATE — VERIFIED</span>
-                <strong>{turn === 'w' ? 'White' : 'Black'} can force mate in {forcedProof.mateIn} moves.</strong>
-                <p>{forcedProof.pv.join(' · ')}</p>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="empty-result"><div className="empty-icon">{position.checkmate ? '♛' : '='}</div><h3>{position.checkmate ? 'Match finished' : position.stalemate ? 'Stalemate' : position.draw ? 'Draw' : 'Offensive analysis'}</h3><p>{position.checkmate ? 'The position is checkmate.' : position.stalemate ? 'No legal moves and no check.' : position.draw ? 'The position is drawn.' : position.valid ? 'Waiting for Stockfish...' : 'Load a valid position first.'}</p></div>
-        )}
-      </section>
-      <section className="analysis-panel defence-panel">
-        <div className="panel-heading"><span>Defence</span><span className="panel-badge">{position.check ? 'Danger' : 'Monitoring'}</span></div>
-        <div className="defence-live">
-          <div className={`defence-status ${position.check ? 'king-in-check' : ''}`}>
-            <span className="result-label">KING SAFETY</span>
-            <strong>{position.check ? `${position.inCheckBy} king is in check` : defenceAnalysis?.mate > 0 ? 'Opponent has a mating threat' : 'No immediate threat detected'}</strong>
-          </div>
-          <p>{position.checkmate ? 'The position is checkmate.' : defenceAnalysis?.mate > 0 ? `${getMateLabel(defenceAnalysis)} is predicted for the opponent.` : 'No forced mate against this king was found within the configured search.'}</p>
-          {defenceAnalysis?.pv?.length > 0 && <div className="pv-card"><span>THREAT CONTINUATION</span><p>{formatPv(defenceAnalysis.fen, defenceAnalysis.pv)}</p></div>}
-          {position.valid && <div className="defending-side">Side defending: <strong>{turn === 'w' ? 'White' : 'Black'}</strong></div>}
-        </div>
-      </section>
+
+      {/* Endgame popup */}
       {endgamePopup && (
         <div className="endgame-overlay" role="dialog" aria-modal="true" aria-label="Match result">
           <div className={`endgame-modal ${endgamePopup.type}`}>
@@ -764,91 +1113,10 @@ function App() {
             <span className="endgame-kicker">MATCH RESULT</span>
             <h2>{endgamePopup.title}</h2>
             <p>{endgamePopup.message}</p>
-            <button type="button" onClick={() => setEndgamePopup(null)}>Continue</button>
+            <button type="button" onClick={() => setEndgamePopup(null)}>Continue editing</button>
           </div>
         </div>
       )}
-      <div className="captured-panel">
-        <div>
-          <span>Captured by White</span>
-          <strong>{capturedByWhite.length ? capturedByWhite.map((piece) => pieceSymbol(piece)).join(' ') : 'None'}</strong>
-        </div>
-        <div>
-          <span>Captured by Black</span>
-          <strong>{capturedByBlack.length ? capturedByBlack.map((piece) => pieceSymbol(piece)).join(' ') : 'None'}</strong>
-        </div>
-      </div>
-      <div className="bottom-side-switch">
-        <span>Pieces at bottom</span>
-        <div className="bottom-side-options">
-          <button
-            type="button"
-            className={boardOrientation === 'w' ? 'active' : ''}
-            onClick={() => setBoardOrientation('w')}
-          ><span className="turn-dot white" />White</button>
-          <button
-            type="button"
-            className={boardOrientation === 'b' ? 'active' : ''}
-            onClick={() => setBoardOrientation('b')}
-          ><span className="turn-dot" />Black</button>
-        </div>
-      </div>
     </div>
   )
 }
-
-export default App
-
-function getCustomCastlingMoves(chess, board, square, castlingRights) {
-    const king = board[square]
-    if (!king || king.type !== 'k') return []
-
-    const rank = king.color === 'w' ? '1' : '8'
-    if (square !== `d${rank}`) return []
-
-    const enemy = king.color === 'w' ? 'b' : 'w'
-    const targets = []
-
-    const queensideRight = king.color === 'w' ? castlingRights.includes('Q') : castlingRights.includes('q')
-    if (queensideRight) {
-      const rook = board[`a${rank}`]
-      if (rook?.type === 'r' && rook.color === king.color && !board[`b${rank}`] && !board[`c${rank}`]) {
-        if ([`d${rank}`, `c${rank}`, `b${rank}`].every((s) => !chess.isAttacked(s, enemy))) targets.push(`b${rank}`)
-      }
-    }
-
-    const kingsideRight = king.color === 'w' ? castlingRights.includes('K') : castlingRights.includes('k')
-    if (kingsideRight) {
-      const rook = board[`h${rank}`]
-      if (rook?.type === 'r' && rook.color === king.color && !board[`e${rank}`] && !board[`f${rank}`] && !board[`g${rank}`]) {
-        if ([`d${rank}`, `e${rank}`, `f${rank}`, `g${rank}`].every((s) => !chess.isAttacked(s, enemy))) targets.push(`g${rank}`)
-      }
-    }
-
-    return targets
-  }
-
-  function classifyMate(analysis, sideToMove) {
-    if (!analysis || analysis.mate === null || !Number.isFinite(analysis.mate)) {
-      return { category: 'no-mate', label: 'No forced mate found within the current search.' }
-    }
-
-    if (analysis.mate > 0) {
-      const sideName = sideToMove === 'w' ? 'White' : 'Black'
-      return { category: 'forced-mate', label: `${sideName} has Forced Mate in ${analysis.mate}.` }
-    }
-
-    if (analysis.mate < 0) {
-      const opponentName = sideToMove === 'w' ? 'Black' : 'White'
-      return { category: 'opponent-mate', label: `${opponentName} has Forced Mate in ${Math.abs(analysis.mate)} against the side to move.` }
-    }
-
-    return { category: 'no-mate', label: 'No forced mate found within the current search.' }
-  }
-
-  function predictedMateCandidates(candidates = []) {
-    if (!candidates.length) return []
-    return candidates
-      .filter((candidate) => candidate.mate !== null && candidate.mate > 0)
-      .slice(0, 3)
-  }

@@ -1,6 +1,6 @@
 import { Chess, validateFen } from 'chess.js'
 
-export const START_FEN = 'rnbkqbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBKQBNR w - - 0 1'
+export const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 export const EMPTY_BOARD = Object.fromEntries(
   ['8', '7', '6', '5', '4', '3', '2', '1'].flatMap((rank) =>
     ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((file) => [`${file}${rank}`, null]),
@@ -54,8 +54,8 @@ export function validatePosition(fen) {
     const chess = new Chess(fen)
     const errors = []
     const pieces = chess.board().flat().filter(Boolean)
-    const whiteKings = pieces.filter((piece) => piece.type === 'k' && piece.color === 'w').length
-    const blackKings = pieces.filter((piece) => piece.type === 'k' && piece.color === 'b').length
+    const whiteKings = pieces.filter((p) => p.type === 'k' && p.color === 'w').length
+    const blackKings = pieces.filter((p) => p.type === 'k' && p.color === 'b').length
     if (whiteKings !== 1) errors.push('Exactly one White king is required.')
     if (blackKings !== 1) errors.push('Exactly one Black king is required.')
 
@@ -89,42 +89,92 @@ export function fenToEditorState(fen) {
   }
 }
 
+/**
+ * Exhaustive forced-mate search (minimax without pruning up to maxPlies).
+ * Returns { mateIn, pv } when the attacking side can force checkmate regardless
+ * of the defender's replies, or null when no forced mate exists within maxPlies.
+ *
+ * attackingColor: 'w' | 'b' — the side trying to deliver checkmate.
+ * maxPlies: search depth (7 = ~mate-in-4 for attacker).
+ */
 export function findForcedMate(fen, attackingColor, maxPlies = 7) {
-  const root = new Chess(fen)
+  // Validate the position first; return null for illegal FENs.
+  try { new Chess(fen) } catch { return null }
 
+  /**
+   * Returns { forced: boolean, pv: string[] }
+   * forced = true  → the attacking side can guarantee checkmate from this node.
+   * forced = false → the defending side can survive or we ran out of depth.
+   */
   function search(chess, pliesLeft, pv) {
-    if (chess.isCheckmate()) return chess.turn() !== attackingColor ? { forced: true, pv } : { forced: false, pv }
-    if (pliesLeft <= 0 || chess.isDraw()) return { forced: false, pv }
+    // Terminal: checkmate means the side that just moved won.
+    if (chess.isCheckmate()) {
+      // chess.turn() is the side that cannot move, i.e. the loser.
+      // If the loser is the defender (not the attacker), attacker won → forced = true.
+      return { forced: chess.turn() !== attackingColor, pv }
+    }
+    // Stalemate or other draw: attacker failed.
+    if (chess.isDraw() || chess.isStalemate()) return { forced: false, pv }
+    if (pliesLeft <= 0) return { forced: false, pv }
 
     const moves = chess.moves({ verbose: true })
     if (!moves.length) return { forced: false, pv }
 
     if (chess.turn() === attackingColor) {
+      // Attacker's turn: needs at least ONE move that forces mate.
       for (const move of moves) {
         const next = new Chess(chess.fen())
-        next.move({ from: move.from, to: move.to, promotion: move.promotion || 'q' })
-        const result = search(next, pliesLeft - 1, [...pv, move.san])
+        const played = next.move({ from: move.from, to: move.to, promotion: move.promotion || 'q' })
+        if (!played) continue
+        const result = search(next, pliesLeft - 1, [...pv, played.san])
         if (result.forced) return { forced: true, pv: result.pv }
       }
       return { forced: false, pv }
+    } else {
+      // Defender's turn: ALL replies must still lead to mate for it to be "forced".
+      let forcedPv = pv
+      for (const move of moves) {
+        const next = new Chess(chess.fen())
+        const played = next.move({ from: move.from, to: move.to, promotion: move.promotion || 'q' })
+        if (!played) continue
+        const result = search(next, pliesLeft - 1, [...pv, played.san])
+        if (!result.forced) return { forced: false, pv: [...pv, played.san] }
+        forcedPv = result.pv // keep any forced line for the PV display
+      }
+      return { forced: true, pv: forcedPv }
     }
-
-    for (const move of moves) {
-      const next = new Chess(chess.fen())
-      next.move({ from: move.from, to: move.to, promotion: move.promotion || 'q' })
-      const result = search(next, pliesLeft - 1, [...pv, move.san])
-      if (!result.forced) return { forced: false, pv: [...pv, move.san] }
-    }
-    return { forced: true, pv }
   }
 
+  const root = new Chess(fen)
   const result = search(root, maxPlies, [])
   if (!result.forced) return null
-  return { mateIn: Math.ceil(result.pv.length / 2), pv: result.pv }
+
+  // mateIn = number of attacker moves, i.e. ceil(pvLength / 2) when attacker moves first.
+  const attackerFirst = root.turn() === attackingColor
+  const mateIn = attackerFirst
+    ? Math.ceil(result.pv.length / 2)
+    : Math.floor(result.pv.length / 2)
+
+  return { mateIn: mateIn || 1, pv: result.pv }
 }
 
+/**
+ * Finds conditional mating opportunities: lines where the attacker can deliver
+ * checkmate after certain opponent replies, but NOT all replies.
+ *
+ * Each result: {
+ *   firstMove        — the attacker's first move (SAN)
+ *   exampleReply     — the opponent reply that loses (SAN)
+ *   matePv           — the proven mating PV after that reply (SAN array)
+ *   mateIn           — total moves to mate including firstMove
+ *   opponentRepliesThatLose   — all losing replies found (SAN[])
+ *   opponentRepliesThatAvoid  — replies that escape (SAN[])
+ * }
+ */
 export function findConditionalMate(fen, attackingColor, maxPlies = 5) {
-  const root = new Chess(fen)
+  let root
+  try { root = new Chess(fen) } catch { return [] }
+
   const results = []
 
   for (const move of root.moves({ verbose: true }).slice(0, 12)) {
@@ -132,24 +182,114 @@ export function findConditionalMate(fen, attackingColor, maxPlies = 5) {
     const played = afterAttack.move({ from: move.from, to: move.to, promotion: move.promotion || 'q' })
     if (!played) continue
 
-    const replies = afterAttack.moves({ verbose: true }).slice(0, 8)
-    let mateIn = null
+    const replies = afterAttack.moves({ verbose: true }).slice(0, 6)
+    let bestMateIn = null
     let avoids = false
+    const mateMoves = []
+    const avoidMoves = []
+    let exampleReply = null
+    let matePv = []
 
     for (const reply of replies) {
       const afterReply = new Chess(afterAttack.fen())
-      afterReply.move({ from: reply.from, to: reply.to, promotion: reply.promotion || 'q' })
-      const proof = findForcedMate(afterReply.fen(), attackingColor, maxPlies)
-      if (!proof) avoids = true
-      else mateIn = proof.mateIn
+      const replyPlayed = afterReply.move({ from: reply.from, to: reply.to, promotion: reply.promotion || 'q' })
+      if (!replyPlayed) continue
+      const proof = findForcedMate(afterReply.fen(), attackingColor, maxPlies - 1)
+      if (proof) {
+        const total = proof.mateIn + 1 // include the first attacking move
+        if (bestMateIn === null || total < bestMateIn) {
+          bestMateIn = total
+          exampleReply = replyPlayed.san
+          matePv = proof.pv
+        }
+        mateMoves.push(replyPlayed.san)
+      } else {
+        avoids = true
+        avoidMoves.push(replyPlayed.san)
+      }
     }
 
-    if (mateIn && avoids) results.push({ firstMove: played.san, opponentResponse: replies.map((reply) => reply.san), mateIn, avoids })
+    if (bestMateIn !== null && avoids) {
+      results.push({
+        firstMove: played.san,
+        exampleReply,
+        matePv,                                       // SAN moves after exampleReply
+        mateIn: bestMateIn,
+        opponentRepliesThatLose: mateMoves.slice(0, 4),
+        opponentRepliesThatAvoid: avoidMoves.slice(0, 4),
+      })
+      if (results.length >= 3) break
+    }
   }
 
-  return results.slice(0, 3)
+  return results
+}
+
+/**
+ * Identify simple tactical motifs from the analysis.
+ * Returns a string label or null.
+ * We only label tactics we can verify from the position directly.
+ */
+export function identifyTactic(fen, uciMove) {
+  if (!uciMove || uciMove === '(none)') return null
+  try {
+    const before = new Chess(fen)
+    const from = uciMove.slice(0, 2)
+    const to = uciMove.slice(2, 4)
+    const movingPiece = before.get(from)
+    if (!movingPiece) return null
+
+    const after = new Chess(fen)
+    const played = after.move({ from, to, promotion: uciMove[4] || 'q' })
+    if (!played) return null
+
+    // Checkmate / Check
+    if (after.isCheckmate()) return 'Checkmate'
+    if (after.inCheck()) {
+      // Double check: two pieces give check simultaneously
+      // chess.js doesn't expose this directly, but we can check if the
+      // san contains '+'  — we'll check the inCheck state from two attackers
+      return played.san.includes('+') ? 'Check' : null
+    }
+
+    // Fork: the moved piece attacks two or more valuable opponent pieces
+    const attackedSquares = after.moves({ verbose: true })
+      .filter((m) => m.from === to && after.get(m.to) && after.get(m.to).color !== movingPiece.color)
+    const valuableAttacked = attackedSquares.filter((m) => {
+      const target = after.get(m.to)
+      return target && ['q', 'r', 'k'].includes(target.type)
+    })
+    if (valuableAttacked.length >= 2) return 'Fork'
+
+    // Skewer / Pin: check if moving piece is now on a line with the enemy king
+    // and there's a piece between them on a slider line
+    if (['b', 'r', 'q'].includes(movingPiece.type)) {
+      const enemyColor = movingPiece.color === 'w' ? 'b' : 'w'
+      const kingSquare = getKingSquare(boardFromChess(after), enemyColor)
+      if (kingSquare) {
+        const df = kingSquare.charCodeAt(0) - to.charCodeAt(0)
+        const dr = Number(kingSquare[1]) - Number(to[1])
+        const steps = Math.max(Math.abs(df), Math.abs(dr))
+        if (steps > 1 && (df === 0 || dr === 0 || Math.abs(df) === Math.abs(dr))) {
+          const stepF = df === 0 ? 0 : df / Math.abs(df)
+          const stepR = dr === 0 ? 0 : dr / Math.abs(dr)
+          const between = []
+          for (let i = 1; i < steps; i++) {
+            const sq = `${String.fromCharCode(to.charCodeAt(0) + i * stepF)}${Number(to[1]) + i * stepR}`
+            const p = after.get(sq)
+            if (p) between.push({ sq, piece: p })
+          }
+          if (between.length === 1 && between[0].piece.color === enemyColor) return 'Pin / Skewer'
+        }
+      }
+    }
+
+    return null
+  } catch {
+    return null
+  }
 }
 
 export function getKingSquare(board, color) {
-  return Object.keys(board).find((square) => board[square]?.type === 'k' && board[square]?.color === color) || null
+  return Object.keys(board).find((sq) => board[sq]?.type === 'k' && board[sq]?.color === color) || null
 }
