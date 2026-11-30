@@ -499,3 +499,24 @@ body { margin: 0; min-width: 320px; min-height: 100vh; background: transparent; 
 
 /* ─── Gap 4: conditional mate distance inline ────────────────────────────── */
 .cond-mate-dist { color: #aeb7d4; font-size: 10px; font-weight: 400; margin-left: 6px; }
+
+/* ─── Feature 1: candidate description ──────────────────────────────────── */
+.candidate-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.candidate-top  { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.candidate-desc {
+  margin: 0; font-size: 10px; color: #8a9bb0; line-height: 1.45;
+  font-style: italic;
+}
+
+/* ─── Feature 2: counterattack callout ───────────────────────────────────── */
+.counterattack-callout {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+  border: 1px solid #c08040; border-radius: 8px;
+  background: linear-gradient(135deg, rgba(180,110,40,.18), rgba(140,80,20,.12));
+}
+.counterattack-callout span {
+  color: #f0b060; font-size: 9px; font-weight: 800; letter-spacing: 1px; text-transform: uppercase;
+}
+.counterattack-callout p {
+  margin: 0; color: #f5d090; font-size: 11px; line-height: 1.55;
+}

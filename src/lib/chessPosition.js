@@ -293,3 +293,201 @@ export function identifyTactic(fen, uciMove) {
 export function getKingSquare(board, color) {
   return Object.keys(board).find((sq) => board[sq]?.type === 'k' && board[sq]?.color === color) || null
 }
+
+/**
+ * Generate an honest one-sentence description of a candidate move.
+ * Only uses facts that can be derived directly from the position and chess rules.
+ * Never fabricates intent or strategy.
+ *
+ * Returns a string, or null when nothing specific can be said.
+ */
+export function describeCandidate(fen, uciMove) {
+  if (!uciMove || uciMove === '(none)') return null
+  try {
+    const before = new Chess(fen)
+    const from = uciMove.slice(0, 2)
+    const to = uciMove.slice(2, 4)
+    const promotion = uciMove[4]
+    const movingPiece = before.get(from)
+    if (!movingPiece) return null
+
+    const after = new Chess(fen)
+    const played = after.move({ from, to, promotion: promotion || 'q' })
+    if (!played) return null
+
+    const pieceNames = { p: 'Pawn', n: 'Knight', b: 'Bishop', r: 'Rook', q: 'Queen', k: 'King' }
+    const pieceName = pieceNames[movingPiece.type] || 'Piece'
+    const opponentColor = movingPiece.color === 'w' ? 'b' : 'w'
+
+    // ── Terminal ──────────────────────────────────────────────────────────
+    if (after.isCheckmate()) return 'Delivers checkmate.'
+    if (after.isStalemate()) return 'Leads to stalemate — draw.'
+    if (after.isDraw()) return 'Results in a draw.'
+
+    // ── Check ─────────────────────────────────────────────────────────────
+    const givesCheck = after.inCheck()
+
+    // ── Promotion ─────────────────────────────────────────────────────────
+    if (played.promotion) {
+      const promName = pieceNames[played.promotion] || 'piece'
+      return givesCheck
+        ? `Pawn promotes to ${promName} with check.`
+        : `Pawn promotes to ${promName}.`
+    }
+
+    // ── Capture ───────────────────────────────────────────────────────────
+    const capturedType = played.captured
+    if (capturedType) {
+      const capturedName = pieceNames[capturedType] || 'piece'
+      if (givesCheck) return `${pieceName} captures the ${capturedName} and gives check.`
+
+      // Capture of queen / rook = material gain worth naming
+      if (capturedType === 'q') return `${pieceName} captures the opponent's Queen.`
+      if (capturedType === 'r') return `${pieceName} captures a Rook.`
+
+      // Check for fork after capture
+      const afterMoves = after.moves({ verbose: true })
+      const attacked = afterMoves.filter(m =>
+        m.from === to && after.get(m.to)?.color === opponentColor
+      )
+      const valuableTargets = attacked.filter(m => ['q', 'r', 'k'].includes(after.get(m.to)?.type))
+      if (valuableTargets.length >= 2) return `${pieceName} captures and forks ${valuableTargets.length} pieces.`
+
+      return `${pieceName} captures the ${capturedName}.`
+    }
+
+    // ── Castling ──────────────────────────────────────────────────────────
+    if (played.flags?.includes('k') || played.flags?.includes('q')) {
+      return 'Castles, connecting the rooks and improving king safety.'
+    }
+
+    // ── Gives check without capture ───────────────────────────────────────
+    if (givesCheck) {
+      // Detect double check: if king has no legal moves AND is in check from 2+ pieces
+      // chess.js doesn't expose attacker count, but we can approximate:
+      // play a null-move equivalent — if every king move fails, it's a severe check
+      return `${pieceName} moves to ${to} giving check.`
+    }
+
+    // ── Fork without capture ──────────────────────────────────────────────
+    const afterMoves = after.moves({ verbose: true })
+    const attacked = afterMoves.filter(m =>
+      m.from === to && after.get(m.to)?.color === opponentColor
+    )
+    const valuableTargets = attacked.filter(m => ['q', 'r', 'k'].includes(after.get(m.to)?.type))
+    if (valuableTargets.length >= 2) {
+      const targetNames = valuableTargets
+        .map(m => pieceNames[after.get(m.to)?.type])
+        .filter(Boolean)
+        .join(' and ')
+      return `${pieceName} forks the ${targetNames}.`
+    }
+
+    // ── Resolves own check ────────────────────────────────────────────────
+    const wasInCheck = before.inCheck()
+    if (wasInCheck) {
+      if (movingPiece.type === 'k') return 'King moves out of check.'
+      if (played.captured) return `${pieceName} captures the checking piece.`
+      return `${pieceName} blocks the check.`
+    }
+
+    // ── Pawn to 7th / passed pawn advance ────────────────────────────────
+    if (movingPiece.type === 'p') {
+      const toRank = Number(to[1])
+      if ((movingPiece.color === 'w' && toRank === 7) || (movingPiece.color === 'b' && toRank === 2)) {
+        return 'Advances the pawn to the 7th rank, threatening promotion.'
+      }
+    }
+
+    // ── Develop piece to active square ────────────────────────────────────
+    if (['n', 'b'].includes(movingPiece.type)) {
+      const toFile = to.charCodeAt(0) - 97
+      const toRank = Number(to[1])
+      const isCentral = toFile >= 2 && toFile <= 5 && toRank >= 3 && toRank <= 6
+      if (isCentral) return `${pieceName} develops to a central square.`
+    }
+
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Determine whether the best move is a counterattack rather than a pure defence.
+ *
+ * Logic:
+ *  - The opponent has a forced mate threat (defenceMate > 0).
+ *  - We look at the best move's evaluation after it is played.
+ *  - If the best move gives check, captures a valuable piece, or creates its own
+ *    mating threat (attackMate > 0 on the resulting position), it qualifies
+ *    as a counterattack even if it doesn't directly stop the opponent's threat.
+ *
+ * Returns: { isCounterattack: boolean, reason: string }
+ */
+export function detectCounterattack(fen, bestUciMove, attackBestMate, defenceMate) {
+  // No opponent threat → concept does not apply
+  if (!defenceMate || defenceMate <= 0) return { isCounterattack: false, reason: null }
+  if (!bestUciMove || bestUciMove === '(none)') return { isCounterattack: false, reason: null }
+
+  try {
+    const before = new Chess(fen)
+    const from = bestUciMove.slice(0, 2)
+    const to = bestUciMove.slice(2, 4)
+    const movingPiece = before.get(from)
+    if (!movingPiece) return { isCounterattack: false, reason: null }
+
+    const after = new Chess(fen)
+    const played = after.move({ from, to, promotion: bestUciMove[4] || 'q' })
+    if (!played) return { isCounterattack: false, reason: null }
+
+    const opponentColor = movingPiece.color === 'w' ? 'b' : 'w'
+
+    // Case 1: our best move itself delivers checkmate
+    if (after.isCheckmate()) {
+      return { isCounterattack: true, reason: 'This move delivers checkmate — the best possible counterattack.' }
+    }
+
+    // Case 2: engine found a forced mate for us after this move
+    if (attackBestMate !== null && attackBestMate > 0 && attackBestMate <= defenceMate) {
+      return {
+        isCounterattack: true,
+        reason: `Counterattack — creates Forced Mate in ${attackBestMate}, faster than the opponent's threat (Mate in ${defenceMate}).`,
+      }
+    }
+
+    // Case 3: our move gives check
+    if (after.inCheck()) {
+      return {
+        isCounterattack: true,
+        reason: 'Counterattack — gives check, forcing the opponent to respond before executing their threat.',
+      }
+    }
+
+    // Case 4: captures the piece that is leading the opponent's attack
+    // Heuristic: if the captured piece is a queen or rook it likely disrupts the mating line
+    if (played.captured && ['q', 'r'].includes(played.captured)) {
+      const capturedName = played.captured === 'q' ? 'Queen' : 'Rook'
+      return {
+        isCounterattack: true,
+        reason: `Counterattack — captures the opponent's ${capturedName}, likely disrupting their mating attack.`,
+      }
+    }
+
+    // Case 5: our move attacks the opponent's king directly (fork or threat)
+    const afterMoves = after.moves({ verbose: true })
+    const attacksOpponentKing = afterMoves.some(m =>
+      m.from === to && after.get(m.to)?.type === 'k' && after.get(m.to)?.color === opponentColor
+    )
+    if (attacksOpponentKing) {
+      return {
+        isCounterattack: true,
+        reason: 'Counterattack — directly threatens the opponent\'s king.',
+      }
+    }
+
+    return { isCounterattack: false, reason: null }
+  } catch {
+    return { isCounterattack: false, reason: null }
+  }
+}

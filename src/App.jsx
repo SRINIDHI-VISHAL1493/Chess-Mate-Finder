@@ -6,6 +6,8 @@ import {
   boardFromChess,
   boardToFen,
   createStartingBoard,
+  describeCandidate,
+  detectCounterattack,
   fenToEditorState,
   findConditionalMate,
   findForcedMate,
@@ -219,6 +221,7 @@ export default function App() {
   // Forced / conditional mate proofs
   const [forcedProof, setForcedProof] = useState(null)
   const [conditionalProofs, setConditionalProofs] = useState([])
+  const [counterattack, setCounterattack] = useState(null)   // { isCounterattack, reason }
 
   // Board orientation and UI
   const [boardOrientation, setBoardOrientation] = useState('w')
@@ -289,6 +292,25 @@ export default function App() {
           setEngineDepth((d) => Math.max(d, result.depth))
           setDefenceAnalysis(result)
           setDefenceSquares(pvSquares(result.fen, result.pv))
+          // Compute counterattack classification once defence analysis is complete
+          // (we need defenceMate from this result and attackMate from the latest attack result)
+          if (result.status === 'complete' && result.mate !== null && result.mate > 0) {
+            // Read the latest attack analysis via a functional state update to avoid stale closure
+            setAttackAnalysis((latestAttack) => {
+              if (latestAttack?.fen === fenRef.current) {
+                const ca = detectCounterattack(
+                  fenRef.current,
+                  latestAttack.bestMove,
+                  latestAttack.mate,
+                  result.mate,
+                )
+                setCounterattack(ca)
+              }
+              return latestAttack // don't change the state, just read it
+            })
+          } else if (result.status === 'complete') {
+            setCounterattack(null)
+          }
         }
       },
     })
@@ -310,6 +332,7 @@ export default function App() {
       setRecommendedMove(null)
       setForcedProof(null)
       setConditionalProofs([])
+      setCounterattack(null)
       setEngineDepth(0)
       return
     }
@@ -322,6 +345,7 @@ export default function App() {
     setRecommendedMove(null)
     setForcedProof(null)
     setConditionalProofs([])
+    setCounterattack(null)
 
     const timer = window.setTimeout(() => {
       engineRef.current?.cancel()
@@ -935,15 +959,19 @@ export default function App() {
                     <span>TOP CANDIDATE MOVES</span>
                     {attackAnalysis.candidates.slice(0, 3).map((c) => {
                       const mv = c.pv?.[0]
-                      // Gap 9: label whether the candidate creates or prevents a mate threat
                       const createsMate = c.mate !== null && c.mate > 0
                       const preventsMate = defenceClass?.category === 'mated' && c.mate !== null && c.mate >= 0
+                      // Feature 1: honest rule-based description of this candidate
+                      const description = mv ? describeCandidate(fen, mv) : null
                       return (
                         <div className="candidate-row" key={`${c.multipv}-${mv}`}>
-                          <div>
-                            <strong>{mv ? uciToSan(fen, mv) : `Candidate ${c.multipv}`}</strong>
-                            {createsMate && <span className="mate-tag">M{Math.abs(c.mate)}</span>}
-                            {!createsMate && preventsMate && <span className="defend-tag">Defends</span>}
+                          <div className="candidate-info">
+                            <div className="candidate-top">
+                              <strong>{mv ? uciToSan(fen, mv) : `Candidate ${c.multipv}`}</strong>
+                              {createsMate && <span className="mate-tag">M{Math.abs(c.mate)}</span>}
+                              {!createsMate && preventsMate && <span className="defend-tag">Defends</span>}
+                            </div>
+                            {description && <p className="candidate-desc">{description}</p>}
                           </div>
                           <div className="candidate-right">
                             <span>{formatEval(c)}</span>
@@ -1052,6 +1080,14 @@ export default function App() {
                 </div>
               )}
 
+              {/* Feature 2: counterattack banner — shown when best move attacks rather than defends */}
+              {counterattack?.isCounterattack && (
+                <div className="counterattack-callout">
+                  <span>COUNTERATTACK RECOMMENDED</span>
+                  <p>{counterattack.reason}</p>
+                </div>
+              )}
+
               {/* Gap 2: "can the position be saved?" */}
               {defenceClass?.category === 'mated' && attackAnalysis?.status === 'complete' && (
                 <div className={`saveable-note ${attackAnalysis.mate !== null && attackAnalysis.mate < 0 ? 'unsaveable' : 'saveable'}`}>
@@ -1067,13 +1103,16 @@ export default function App() {
                   <span>YOUR CANDIDATE REPLIES</span>
                   {attackAnalysis.candidates.slice(0, 3).map((c) => {
                     const mv = c.pv?.[0]
-                    // Gap 9 (defence side): tag if this candidate prevents the forced mate
                     const preventsMate = c.mate === null || c.mate >= 0
+                    const description = mv ? describeCandidate(fen, mv) : null
                     return (
                       <div className="candidate-row" key={`def-${c.multipv}-${mv}`}>
-                        <div>
-                          <strong>{mv ? uciToSan(fen, mv) : `Option ${c.multipv}`}</strong>
-                          {preventsMate && <span className="defend-tag">Defends</span>}
+                        <div className="candidate-info">
+                          <div className="candidate-top">
+                            <strong>{mv ? uciToSan(fen, mv) : `Option ${c.multipv}`}</strong>
+                            {preventsMate && <span className="defend-tag">Defends</span>}
+                          </div>
+                          {description && <p className="candidate-desc">{description}</p>}
                         </div>
                         <div className="candidate-right">
                           <span>{formatEval(c)}</span>
