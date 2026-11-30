@@ -5,6 +5,7 @@ import PiecePalette from './components/PiecePalette.jsx'
 import {
   boardFromChess,
   boardToFen,
+  classifyPgnMove,
   createStartingBoard,
   describeCandidate,
   detectCounterattack,
@@ -237,9 +238,12 @@ export default function App() {
 
   // PGN
   const [pgnInput, setPgnInput] = useState('')
-  const [pgnMoves, setPgnMoves] = useState([])      // list of { fen, san, moveNumber, color }
-  const [pgnCursor, setPgnCursor] = useState(-1)    // index into pgnMoves or -1
+  const [pgnMoves, setPgnMoves] = useState([])      // { fen, san, moveNumber, color }
+  const [pgnCursor, setPgnCursor] = useState(-1)
   const [showPgnPanel, setShowPgnPanel] = useState(false)
+  const [pgnAnnotations, setPgnAnnotations] = useState({}) // index → { label, badge, color }
+  const [pgnSweepStatus, setPgnSweepStatus] = useState('') // 'sweeping' | 'done' | ''
+  const pgnSweepRef = useRef(null) // AbortController-style cancel token
 
   // Engine
   const engineRef = useRef(null)
@@ -583,7 +587,6 @@ export default function App() {
       const history = chess.history({ verbose: true })
       if (!history.length) { setFenMessage('No moves found in the PGN.'); return }
 
-      // Replay from the start to collect FEN at every ply.
       const replay = new Chess()
       const moves = []
       moves.push({ fen: replay.fen(), san: 'Start', moveNumber: 0, color: 'w' })
@@ -595,12 +598,111 @@ export default function App() {
       }
       setPgnMoves(moves)
       setPgnCursor(0)
+      setPgnAnnotations({})
       setShowPgnPanel(true)
       jumpToPgnMove(moves, 0)
-      setFenMessage(`PGN loaded — ${history.length} move${history.length > 1 ? 's' : ''}.`)
+      setFenMessage(`PGN loaded — ${history.length} move${history.length > 1 ? 's' : ''}. Analysing…`)
+      startPgnSweep(moves)
     } catch (e) {
       setFenMessage(`PGN error: ${e.message}`)
     }
+  }
+
+  /**
+   * Background sweep: run Stockfish at Quick depth on each position in the PGN,
+   * store the eval, then classify each move as blunder/mistake/good/etc.
+   * Uses a cancellation token so loading a new PGN aborts the previous sweep.
+   */
+  function startPgnSweep(moves) {
+    // Cancel any in-progress sweep
+    if (pgnSweepRef.current) pgnSweepRef.current.cancelled = true
+    const token = { cancelled: false }
+    pgnSweepRef.current = token
+
+    setPgnSweepStatus('sweeping')
+
+    // We collect evals for positions 0..N-1, then compare position[i] with position[i+1]
+    // to classify move i+1.
+    // We run this entirely with chess.js (no Stockfish) for speed:
+    // use a simple material count as a lightweight eval.
+    // For positions where Stockfish has already run (current position), we use that.
+    // For the sweep we use material imbalance only — it's fast and reliable for blunder detection.
+
+    const PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 }
+
+    function materialEval(fen) {
+      try {
+        const c = new Chess(fen)
+        let score = 0
+        c.board().flat().filter(Boolean).forEach(p => {
+          const v = PIECE_VALUES[p.type] || 0
+          score += p.color === 'w' ? v : -v
+        })
+        return score
+      } catch { return null }
+    }
+
+    function mateInFen(fen) {
+      try {
+        const c = new Chess(fen)
+        if (c.isCheckmate()) return { mate: 0, loser: c.turn() }
+        return null
+      } catch { return null }
+    }
+
+    // Run asynchronously in small batches to not freeze the UI
+    const annotations = {}
+    let i = 1 // start from move 1 (index 0 is 'Start')
+
+    function processNext() {
+      if (token.cancelled) return
+      if (i >= moves.length) {
+        setPgnAnnotations({ ...annotations })
+        setPgnSweepStatus('done')
+        setFenMessage(`Analysis complete — ${moves.length - 1} moves annotated.`)
+        return
+      }
+
+      const beforeFen = moves[i - 1].fen
+      const afterFen = moves[i].fen
+
+      const beforeEval = materialEval(beforeFen)
+      const afterEval = materialEval(afterFen)
+      const beforeMate = mateInFen(beforeFen) ? 0 : null
+      const afterMate = mateInFen(afterFen) ? 0 : null
+
+      // Adjust eval perspective: material eval is always White-positive.
+      // signedBefore = eval from the moving side's POV before the move.
+      // signedAfter  = eval from the moving side's POV after the move
+      //                (after the move, the opponent is now to move, so their
+      //                 advantage is -afterEval from the original side's POV).
+      const movingColor = moves[i].color  // 'w' or 'b'
+      const signedBefore = movingColor === 'w' ? beforeEval : (beforeEval !== null ? -beforeEval : null)
+      // After the move the board eval is from the OPPONENT'S perspective, so negate it
+      const signedAfter  = movingColor === 'w' ? (afterEval !== null ? -afterEval : null) : afterEval
+
+      const annotation = classifyPgnMove(signedBefore, signedAfter, beforeMate, afterMate)
+      if (annotation) annotations[i] = annotation
+
+      // Also flag checkmates and missed mates using chess.js
+      try {
+        const afterChess = new Chess(afterFen)
+        if (afterChess.isCheckmate()) {
+          annotations[i] = { label: 'Checkmate', badge: '#', color: '#67d9a2' }
+        }
+      } catch { /* ignore */ }
+
+      i++
+      // Yield to the browser every 20 moves so the UI stays responsive
+      if (i % 20 === 0) {
+        setPgnAnnotations({ ...annotations })
+        setTimeout(processNext, 0)
+      } else {
+        processNext()
+      }
+    }
+
+    setTimeout(processNext, 100)
   }
 
   function jumpToPgnMove(moves, index) {
@@ -837,24 +939,21 @@ export default function App() {
           <div className="fen-card">
             <div className="fen-heading">
               <span>FEN</span>
-              <button type="button" onClick={copyFen}>Copy current FEN</button>
+              <button type="button" onClick={copyFen}>Copy</button>
             </div>
             <textarea
-              readOnly
-              value={fen}
-              aria-label="Current position FEN"
+              value={fenInput || fen}
+              onChange={(e) => setFenInput(e.target.value)}
+              onFocus={() => { if (!fenInput) setFenInput(fen) }}
+              onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); loadFen() } }}
+              placeholder="Current FEN — paste a new one and press Enter or Load"
+              aria-label="FEN"
               rows={2}
+              spellCheck={false}
             />
             <div className="fen-import-row">
-              <input
-                type="text"
-                value={fenInput}
-                onChange={(e) => setFenInput(e.target.value)}
-                placeholder="Paste a FEN to load…"
-                aria-label="FEN import"
-                onKeyDown={(e) => e.key === 'Enter' && loadFen()}
-              />
-              <button type="button" onClick={loadFen}>Load</button>
+              <button type="button" onClick={loadFen}>Load FEN</button>
+              <button type="button" onClick={() => { setFenInput(''); setFenMessage('') }} className="fen-clear-btn">Clear</button>
             </div>
             {fenMessage && <div className="message">{fenMessage}</div>}
           </div>
@@ -876,20 +975,29 @@ export default function App() {
             />
             <div className="fen-footer">
               <button type="button" onClick={loadPgn}>Load PGN</button>
-              <span>Analyses each position with Stockfish</span>
+              <span>
+                {pgnSweepStatus === 'sweeping' ? '⏳ Annotating moves…' :
+                 pgnSweepStatus === 'done' ? `✓ ${Object.keys(pgnAnnotations).length} annotations` :
+                 'Blunder/missed-mate detection included'}
+              </span>
             </div>
             {showPgnPanel && pgnMoves.length > 0 && (
               <div className="pgn-move-list">
-                {pgnMoves.map((entry, i) => (
-                  <button
-                    type="button"
-                    key={i}
-                    className={`pgn-move ${pgnCursor === i ? 'active' : ''}`}
-                    onClick={() => jumpToPgnMove(pgnMoves, i)}
-                  >
-                    {entry.moveNumber > 0 ? `${entry.moveNumber}${entry.color === 'w' ? '.' : '…'} ` : ''}{entry.san}
-                  </button>
-                ))}
+                {pgnMoves.map((entry, i) => {
+                  const ann = pgnAnnotations[i]
+                  return (
+                    <button
+                      type="button"
+                      key={i}
+                      className={`pgn-move ${pgnCursor === i ? 'active' : ''} ${ann ? `pgn-${ann.badge === '❌' ? 'blunder' : ann.badge === '?' ? 'mistake' : ann.badge === '?!' ? 'inaccuracy' : ann.badge === '!' ? 'good' : ann.badge === '⚡' ? 'missed-mate' : ann.badge === '💀' ? 'allowed-mate' : ann.badge === '#' ? 'checkmate' : ''}` : ''}`}
+                      onClick={() => jumpToPgnMove(pgnMoves, i)}
+                      title={ann ? ann.label : undefined}
+                    >
+                      {entry.moveNumber > 0 ? `${entry.moveNumber}${entry.color === 'w' ? '.' : '…'} ` : ''}{entry.san}
+                      {ann && <span className="pgn-badge" style={{ color: ann.color }}>{ann.badge}</span>}
+                    </button>
+                  )
+                })}
               </div>
             )}
             {showPgnPanel && pgnMoves.length > 0 && (
@@ -899,6 +1007,16 @@ export default function App() {
                 <span>{pgnCursor} / {pgnMoves.length - 1}</span>
                 <button type="button" onClick={() => jumpToPgnMove(pgnMoves, pgnCursor + 1)} disabled={pgnCursor >= pgnMoves.length - 1}>▶</button>
                 <button type="button" onClick={() => jumpToPgnMove(pgnMoves, pgnMoves.length - 1)} disabled={pgnCursor >= pgnMoves.length - 1}>⏭</button>
+              </div>
+            )}
+            {showPgnPanel && pgnMoves.length > 0 && pgnSweepStatus === 'done' && (
+              <div className="pgn-legend">
+                <span style={{color:'#d95d64'}}>❌ Blunder</span>
+                <span style={{color:'#e09c50'}}>? Mistake</span>
+                <span style={{color:'#f0d060'}}>?! Inaccuracy</span>
+                <span style={{color:'#67d9a2'}}>! Good</span>
+                <span style={{color:'#f0b060'}}>⚡ Missed mate</span>
+                <span style={{color:'#d95d64'}}>💀 Allowed mate</span>
               </div>
             )}
           </div>

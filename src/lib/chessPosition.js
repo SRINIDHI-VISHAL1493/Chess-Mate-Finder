@@ -257,32 +257,119 @@ export function identifyTactic(fen, uciMove) {
     const played = after.move({ from, to, promotion: uciMove[4] || 'q' })
     if (!played) return null
 
-    // Checkmate / Check
+    const opponentColor = movingPiece.color === 'w' ? 'b' : 'w'
+
+    // ── Checkmate ─────────────────────────────────────────────────────────
     if (after.isCheckmate()) return 'Checkmate'
+
+    // ── Double check: king is in check and has no legal capture/block escape
+    // A double check forces the king to move. We approximate by checking if
+    // the move gives check AND the previous position also had a piece
+    // threatening the king from a different direction.
     if (after.inCheck()) {
-      // Double check: two pieces give check simultaneously
-      // chess.js doesn't expose this directly, but we can check if the
-      // san contains '+'  — we'll check the inCheck state from two attackers
-      return played.san.includes('+') ? 'Check' : null
+      // Check if two pieces are now giving check simultaneously.
+      // We detect this by: after the move, temporarily remove the moved piece
+      // and see if the king is still in check from a different attacker.
+      try {
+        const testAfter = new Chess(after.fen())
+        const movedPieceOnTo = testAfter.get(to)
+        if (movedPieceOnTo) {
+          // Temporarily remove the moved piece — if still in check, it's a double check
+          const tempFen = after.fen().replace(/\S+/, () => {
+            // We can't easily edit FEN this way; use board manipulation instead
+            return after.fen().split(' ')[0]
+          })
+          // Simpler: count attacker pieces via move generation
+          // If the king has ZERO legal moves and is in check → severe check
+          const kingMoves = after.moves({ square: after.board().flat().find(p => p?.type === 'k' && p?.color === opponentColor)?.square || '', verbose: true })
+          // Use the san — double check always has '+' and the king cannot capture both attackers
+          if (played.san.includes('+')) {
+            // Check discovered attack: was the original square on a line with the king?
+            const kingSquares = after.board().flat().filter(Boolean)
+            // Find opponent king square
+            let kingFile = -1, kingRank = -1
+            after.board().forEach((row, ri) => {
+              row.forEach((p, fi) => {
+                if (p?.type === 'k' && p?.color === opponentColor) {
+                  kingFile = fi; kingRank = 8 - ri
+                }
+              })
+            })
+            if (kingFile >= 0) {
+              const fromFile = from.charCodeAt(0) - 97
+              const fromRank = Number(from[1])
+              const toFile = to.charCodeAt(0) - 97
+              const toRank = Number(to[1])
+              // If the piece moved away from a line that reveals a check on the king
+              const wasOnSameFile = fromFile === kingFile
+              const wasOnSameRank = fromRank === kingRank
+              const wasOnSameDiag = Math.abs(fromFile - kingFile) === Math.abs(fromRank - kingRank)
+              const isOnSameFile = toFile === kingFile
+              const isOnSameRank = toRank === kingRank
+              const isOnSameDiag = Math.abs(toFile - kingFile) === Math.abs(toRank - kingRank)
+              // Discovered check: moved OFF the line, revealing an attacker behind
+              if ((wasOnSameFile && !isOnSameFile) || (wasOnSameRank && !isOnSameRank) || (wasOnSameDiag && !isOnSameDiag)) {
+                // Also the moved piece itself gives check
+                if (isOnSameFile || isOnSameRank || isOnSameDiag) return 'Double Check'
+                return 'Discovered Check'
+              }
+            }
+          }
+        }
+      } catch { /* fall through */ }
+      return 'Check'
     }
 
-    // Fork: the moved piece attacks two or more valuable opponent pieces
-    const attackedSquares = after.moves({ verbose: true })
-      .filter((m) => m.from === to && after.get(m.to) && after.get(m.to).color !== movingPiece.color)
-    const valuableAttacked = attackedSquares.filter((m) => {
+    // ── Fork: moved piece attacks two or more valuable opponent pieces ────
+    const afterMoves = after.moves({ verbose: true })
+    const attackedByMoved = afterMoves.filter(m =>
+      m.from === to && after.get(m.to)?.color === opponentColor
+    )
+    const valuableTargets = attackedByMoved.filter(m => {
       const target = after.get(m.to)
       return target && ['q', 'r', 'k'].includes(target.type)
     })
-    if (valuableAttacked.length >= 2) return 'Fork'
+    if (valuableTargets.length >= 2) return 'Fork'
 
-    // Skewer / Pin: check if moving piece is now on a line with the enemy king
-    // and there's a piece between them on a slider line
+    // ── Back-rank weakness: rook or queen moves to the opponent's back rank ─
+    // and the opponent's back rank pawns don't cover the king's escape
+    if (['r', 'q'].includes(movingPiece.type)) {
+      const backRank = opponentColor === 'w' ? 1 : 8
+      if (Number(to[1]) === backRank) {
+        // Check if opponent king is on back rank and has no escape
+        let kingOnBackRank = false
+        after.board().forEach((row, ri) => {
+          const rank = 8 - ri
+          if (rank === backRank) {
+            row.forEach(p => {
+              if (p?.type === 'k' && p?.color === opponentColor) kingOnBackRank = true
+            })
+          }
+        })
+        if (kingOnBackRank) {
+          const kingMoves = after.moves({ verbose: true }).filter(m => {
+            const p = after.get(m.from)
+            return p?.type === 'k' && p?.color === opponentColor
+          })
+          if (kingMoves.length <= 1) return 'Back-rank threat'
+        }
+      }
+    }
+
+    // ── Skewer / Pin: slider on a line with enemy king, piece between them ─
     if (['b', 'r', 'q'].includes(movingPiece.type)) {
-      const enemyColor = movingPiece.color === 'w' ? 'b' : 'w'
-      const kingSquare = getKingSquare(boardFromChess(after), enemyColor)
-      if (kingSquare) {
-        const df = kingSquare.charCodeAt(0) - to.charCodeAt(0)
-        const dr = Number(kingSquare[1]) - Number(to[1])
+      const enemyColor = opponentColor
+      let kingFile = -1, kingRank = -1
+      after.board().forEach((row, ri) => {
+        row.forEach((p, fi) => {
+          if (p?.type === 'k' && p?.color === enemyColor) {
+            kingFile = fi; kingRank = 8 - ri
+          }
+        })
+      })
+      if (kingFile >= 0) {
+        const df = kingFile - (to.charCodeAt(0) - 97)
+        const dr = kingRank - Number(to[1])
         const steps = Math.max(Math.abs(df), Math.abs(dr))
         if (steps > 1 && (df === 0 || dr === 0 || Math.abs(df) === Math.abs(dr))) {
           const stepF = df === 0 ? 0 : df / Math.abs(df)
@@ -306,6 +393,41 @@ export function identifyTactic(fen, uciMove) {
 
 export function getKingSquare(board, color) {
   return Object.keys(board).find((sq) => board[sq]?.type === 'k' && board[sq]?.color === color) || null
+}
+
+/**
+ * Classify a PGN move annotation from stored engine results.
+ *
+ * beforeEval: evaluation (number) BEFORE the move was played (from the side to move's perspective)
+ * afterEval:  evaluation (number) AFTER the move (negated — now from other side's perspective)
+ * beforeMate: mate score before (positive = side to move can mate)
+ * afterMate:  mate score after (from the other side's perspective — positive means they can mate now)
+ *
+ * Returns: { label, badge, color }
+ */
+export function classifyPgnMove(beforeEval, afterEval, beforeMate, afterMate) {
+  // Missed forced mate: had a forced mate before, don't have one after
+  if (beforeMate !== null && beforeMate > 0 && (afterMate === null || afterMate <= 0)) {
+    return { label: 'Missed forced mate', badge: '⚡', color: '#f0b060' }
+  }
+
+  // Allowed opponent forced mate: opponent now has a forced mate they didn't before
+  if (afterMate !== null && afterMate > 0 && (beforeMate === null || beforeMate <= 0)) {
+    return { label: 'Allowed forced mate', badge: '💀', color: '#d95d64' }
+  }
+
+  // Both evals are numbers — compare the swing
+  if (typeof beforeEval === 'number' && typeof afterEval === 'number') {
+    // Both values are from the moving side's perspective.
+    // A positive swing means the position got worse for the moving side.
+    const swing = beforeEval - afterEval
+    if (swing >= 3.0) return { label: 'Blunder', badge: '❌', color: '#d95d64' }
+    if (swing >= 1.5) return { label: 'Mistake', badge: '?', color: '#e09c50' }
+    if (swing >= 0.5) return { label: 'Inaccuracy', badge: '?!', color: '#f0d060' }
+    if (swing <= -1.0) return { label: 'Good move', badge: '!', color: '#67d9a2' }
+  }
+
+  return null
 }
 
 /**
