@@ -148,12 +148,49 @@ function pvSquares(fen, pv = []) {
   } catch { return [] }
 }
 
-/** Legal destinations for a piece on `square` using chess.js. */
-function getLegalDestinations(fen, square) {
+/** Legal destinations for a piece on `square` using chess.js, plus custom queenside castling for king-on-d. */
+function getLegalDestinations(fen, square, castlingRights) {
+  let destinations = []
   try {
     const chess = new Chess(fen)
-    return chess.moves({ square, verbose: true }).map((m) => m.to)
+    destinations = chess.moves({ square, verbose: true }).map((m) => m.to)
   } catch { return [] }
+
+  // chess.js doesn't generate O-O-O when the king is on the d-file (non-standard position).
+  // We detect and add it manually.
+  const piece = (() => { try { return new Chess(fen).get(square) } catch { return null } })()
+  if (piece?.type === 'k') {
+    const rank = square[1]           // '1' or '8'
+    const color = piece.color        // 'w' or 'b'
+    const qRight = color === 'w' ? 'Q' : 'q'
+    const kRight = color === 'w' ? 'K' : 'k'
+
+    if ((castlingRights || '').includes(qRight)) {
+      // Queenside: king on d-file, rook on a-file
+      // King must be on d-rank, rook on a-rank, b and c must be empty
+      if (square === `d${rank}`) {
+        try {
+          const chess = new Chess(fen)
+          const rook = chess.get(`a${rank}`)
+          const b = chess.get(`b${rank}`)
+          const c = chess.get(`c${rank}`)
+          const enemy = color === 'w' ? 'b' : 'w'
+          // Path must be empty and king must not pass through check
+          if (
+            rook?.type === 'r' && rook.color === color &&
+            !b && !c &&
+            !chess.isAttacked(`d${rank}`, enemy) &&
+            !chess.isAttacked(`c${rank}`, enemy) &&
+            !chess.isAttacked(`b${rank}`, enemy)
+          ) {
+            destinations.push(`b${rank}`)
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+
+  return [...new Set(destinations)]
 }
 
 /** Build the board object after a chess.js move is applied. */
@@ -421,6 +458,32 @@ export default function App() {
     // If we have a piece selected and click a legal destination, execute the move.
     if (movingFrom) {
       if (legalSquares.includes(square)) {
+        // Check if this is a custom queenside castle (king on d-file → b-file)
+        const movingPiece = board[movingFrom]
+        const rank = movingFrom[1]
+        const isCustomQueensideCastle =
+          movingPiece?.type === 'k' &&
+          movingFrom === `d${rank}` &&
+          square === `b${rank}` &&
+          board[`a${rank}`]?.type === 'r' &&
+          board[`a${rank}`]?.color === movingPiece.color
+
+        if (isCustomQueensideCastle) {
+          // Manually execute: king d→b, rook a→c
+          const nextBoard = {
+            ...board,
+            [`d${rank}`]: null,
+            [`b${rank}`]: movingPiece,
+            [`a${rank}`]: null,
+            [`c${rank}`]: { color: movingPiece.color, type: 'r' },
+          }
+          const nextCastling = movingPiece.color === 'w'
+            ? castling.replace('K', '').replace('Q', '')
+            : castling.replace('k', '').replace('q', '')
+          commit(nextBoard, turn === 'w' ? 'b' : 'w', nextCastling || '-', '-')
+          return
+        }
+
         try {
           const chess = new Chess(fen)
           const m = chess.move({ from: movingFrom, to: square, promotion: 'q' })
@@ -443,7 +506,7 @@ export default function App() {
 
       // Clicked a different piece of the same color — switch selection.
       if (board[square]?.color === turn) {
-        const dests = getLegalDestinations(fen, square)
+        const dests = getLegalDestinations(fen, square, castling)
         setMovingFrom(square)
         setLegalSquares(dests)
         return
@@ -461,7 +524,7 @@ export default function App() {
         setMoveError(`It is ${turn === 'w' ? 'White' : 'Black'}'s turn to move.`)
         return
       }
-      const dests = getLegalDestinations(fen, square)
+      const dests = getLegalDestinations(fen, square, castling)
       setMovingFrom(square)
       setLegalSquares(dests)
     }

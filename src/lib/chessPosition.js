@@ -76,11 +76,25 @@ export function validatePosition(fen) {
 }
 
 export function fenToEditorState(fen) {
-  const result = validateFen(fen)
+  // Auto-complete FENs that are missing the halfmove/fullmove count fields.
+  // Many FEN sources omit them. We append defaults so chess.js can parse it.
+  const trimmed = fen.trim()
+  const parts = trimmed.split(/\s+/)
+  let normalised = trimmed
+  if (parts.length === 4) normalised = `${trimmed} 0 1`
+  else if (parts.length === 5) normalised = `${trimmed} 1`
+  else if (parts.length < 4) {
+    // Only piece placement given — add all missing fields
+    if (parts.length === 1) normalised = `${trimmed} w - - 0 1`
+    else if (parts.length === 2) normalised = `${trimmed} - - 0 1`
+    else if (parts.length === 3) normalised = `${trimmed} - 0 1`
+  }
+
+  const result = validateFen(normalised)
   if (!result.ok) throw new Error(result.error)
 
-  const chess = new Chess(fen)
-  const fields = fen.trim().split(/\s+/)
+  const chess = new Chess(normalised)
+  const fields = normalised.split(/\s+/)
   return {
     board: boardFromChess(chess),
     turn: fields[1] === 'b' ? 'b' : 'w',
