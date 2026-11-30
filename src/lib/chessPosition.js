@@ -9,7 +9,7 @@ export const EMPTY_BOARD = Object.fromEntries(
 
 export function createStartingBoard() {
   const chess = new Chess(START_FEN)
-  return { board: boardFromChess(chess), turn: 'w', castling: '-', enPassant: '-' }
+  return { board: boardFromChess(chess), turn: 'w', castling: 'KQkq', enPassant: '-' }
 }
 
 export function boardFromChess(chess) {
