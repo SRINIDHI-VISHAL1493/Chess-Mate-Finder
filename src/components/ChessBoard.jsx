@@ -18,7 +18,7 @@ export default function ChessBoard({
   onSquareClick,
 }) {
   const ranks = orientation === 'b' ? BLACK_RANKS : WHITE_RANKS
-  const files = FILES  // a→h always left to right, regardless of orientation
+  const files = orientation === 'b' ? [...FILES].reverse() : FILES
 
   return (
     <div className="board-shell">
