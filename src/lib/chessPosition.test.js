@@ -37,12 +37,12 @@ describe('Scenario 1 — Standard starting position', () => {
     expect(start.turn).toBe('w')
   })
 
-  it('king on d-file, queen on e-file', () => {
+  it('king on e-file, queen on d-file', () => {
     const c = new Chess(fen)
-    expect(c.get('d1')?.type).toBe('k')
-    expect(c.get('e1')?.type).toBe('q')
-    expect(c.get('d8')?.type).toBe('k')
-    expect(c.get('e8')?.type).toBe('q')
+    expect(c.get('d1')?.type).toBe('q')
+    expect(c.get('e1')?.type).toBe('k')
+    expect(c.get('d8')?.type).toBe('q')
+    expect(c.get('e8')?.type).toBe('k')
   })
 
   it('no forced mate in starting position', () => {

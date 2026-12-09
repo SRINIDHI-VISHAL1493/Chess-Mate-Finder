@@ -1,6 +1,6 @@
 import { Chess, validateFen } from 'chess.js'
 
-export const START_FEN = 'rnbkqbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBKQBNR w - - 0 1'
+export const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1'
 export const EMPTY_BOARD = Object.fromEntries(
   ['8', '7', '6', '5', '4', '3', '2', '1'].flatMap((rank) =>
     ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map((file) => [`${file}${rank}`, null]),
