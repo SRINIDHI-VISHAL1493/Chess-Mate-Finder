@@ -315,18 +315,19 @@ export default function App() {
           }
           if (result.status === 'complete') {
             if (result.mate !== null && result.mate > 0) {
-              const proof = findForcedMate(result.fen, turn, 7)
+              // 5-ply is enough to verify mate-in-1,2,3 — 7-ply adds seconds with little gain
+              const proof = findForcedMate(result.fen, turn, 5)
               setForcedProof(proof)
             } else {
               setForcedProof(null)
             }
-            // Gap 3: always search for conditional mates (depth 3 max to stay fast).
-            // Run in a macrotask so it never blocks the render cycle.
+            // Run conditional mate search 2s after analysis completes — only if position unchanged.
+            // This avoids blocking mid-game play with a slow JS search.
             setTimeout(() => {
-              if (result.fen !== fenRef.current) return // position changed while we waited
+              if (result.fen !== fenRef.current) return
               const conditionals = findConditionalMate(result.fen, turn, 3)
               setConditionalProofs(conditionals)
-            }, 0)
+            }, 2000)
           }
         } else if (result.kind === 'defence') {
           if (result.fen !== defenceFenRef.current) return
@@ -378,7 +379,8 @@ export default function App() {
       return
     }
 
-    // Debounce rapid edits by 450 ms.
+    // Debounce: wait 800ms after the last board change before querying the engine.
+    // This prevents every move in a rapid sequence from triggering a full search.
     setAttackAnalysis(null)
     setDefenceAnalysis(null)
     setAttackSquares([])
@@ -392,7 +394,7 @@ export default function App() {
       engineRef.current?.cancel()
       engineRef.current?.analyze(fen, strengthDepth, 'attack')
       engineRef.current?.analyze(defenceFen, strengthDepth, 'defence')
-    }, 450)
+    }, 800)
 
     return () => {
       window.clearTimeout(timer)
